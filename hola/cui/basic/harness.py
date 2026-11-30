@@ -296,7 +296,7 @@ class ChatHarness:
                     and transition.on_event is ResponseEvent.CALL_TOOL
                 ):
                 self.response_fsm.add_transition_hook(
-                    transition, lambda *_: self.console.write_line("")
+                    transition, self._call_tool_hook
                 )
 
     async def _open_thought_hook(
@@ -309,12 +309,18 @@ class ChatHarness:
             self, transition, context: dict, data: object
         ) -> None:
         if context.get("stream_thinking"):
-            await context["console"].write_stream(f"\n{GREEN}</thought>{RESET}\n\n")
+            await context["console"].write_stream(f"\n{GREEN}</thought>{RESET}\n")
 
     async def _write_prefix_hook(
             self, transition, context: dict, data: object
         ) -> None:
         await context["console"].write_stream(f"{GREEN}assistant>{RESET} ")
+
+    async def _call_tool_hook(
+            self, transition, context: dict, data: object
+        ) -> None:
+        if context.get("stream_thinking"):
+            await context["console"].write_stream("\n")
 
     async def submit(self, text: str) -> None:
         """Queue a user message for the worker."""
@@ -410,10 +416,10 @@ class ChatHarness:
                     raise
                 except Exception as error:
                     self.history.pop()
-                    await self.console.write_line(f"{RED}[error] {error}{RESET}")
+                    await self.console.write_stream(f"{RED}[error] {error}{RESET}\n")
                     if self.verbose:
-                        await self.console.write_line(
-                            f"{MAGENTA}{traceback.format_exc()}{RESET}"
+                        await self.console.write_stream(
+                            f"{MAGENTA}{traceback.format_exc()}{RESET}\n"
                         )
                     break
 
@@ -503,10 +509,10 @@ class ChatHarness:
                 if chunk.done:
                     break
         except Exception as e:
-            await self.console.write_line(f"{RED}[error] {e}{RESET}")
+            await self.console.write_stream(f"{RED}[error] {e}{RESET}\n")
             if self.verbose:
-                await self.console.write_line(
-                    f"{MAGENTA}{traceback.format_exc()}{RESET}"
+                await self.console.write_stream(
+                    f"{MAGENTA}{traceback.format_exc()}{RESET}\n"
                 )
         finally:
             await fsm.input(ResponseEvent.END_RESPONSE)

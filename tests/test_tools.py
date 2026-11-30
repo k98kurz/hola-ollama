@@ -25,8 +25,10 @@ from hola.tools.compat import (
     process_assistant_message,
 )
 from hola.tools.core import (
+    _convert_arguments_for_tool,
     _interpolate_arguments,
     _interpolate_template,
+    _validate_args,
 )
 import asyncio
 import shutil
@@ -207,6 +209,50 @@ class TestTools(unittest.IsolatedAsyncioTestCase):
             schema["properties"]["tags"]["nullable"],
             True,
         )
+
+    async def test_validate_args_honors_nullable(self):
+        """An explicit `None` passes validation for nullable schema
+            properties but is still rejected for non-nullable ones.
+        """
+        schema = {
+            "type": "object",
+            "properties": {
+                "maybe": {"type": "string", "nullable": True},
+                "must": {"type": "string"},
+            },
+            "required": ["must"],
+        }
+        _validate_args({"must": "x", "maybe": None}, schema)
+
+        with self.assertRaises(ToolExecutionError) as e:
+            _validate_args({"must": None}, schema)
+        assert "must" in str(e.exception)
+
+        with self.assertRaises(ToolExecutionError) as e:
+            _validate_args({"must": "x", "maybe": 7}, schema)
+        assert "maybe" in str(e.exception)
+
+    async def test_convert_args_keeps_nullable_none(self):
+        """A nullable argument keeps its `None` value through
+            conversion instead of becoming the string "None".
+        """
+        tool_def = ToolDefinition(
+            name="nullable_tool",
+            description="Nullable tool",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "cursor": {"type": "string", "nullable": True},
+                    "count": {"type": "integer"},
+                },
+                "required": [],
+            },
+        )
+        converted = await _convert_arguments_for_tool(
+            {"cursor": None, "count": 3}, tool_def
+        )
+        assert converted["cursor"] is None, converted
+        assert converted["count"] == 3, converted
 
     async def test_schema_generation_complex_types(self):
         """Test JSON schema generation for complex types."""

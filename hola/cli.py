@@ -1,12 +1,11 @@
-import argparse
-import asyncio
-import shutil
 from pathlib import Path
 from importlib.resources import files
-
 from hola.cui.basic.chat import DEFAULT_HOST, DEFAULT_MODEL, run_chat
 from hola.tools import get_tool, list_tools
 from hola.tools.types import ToolDefinition
+import argparse
+import asyncio
+import shutil
 
 
 def get_skill_command(output_dir: str | None = None) -> None:
@@ -63,13 +62,25 @@ def codex_skill_command() -> None:
     print(f"Skill copied to {output_path}/SKILL.md")
 
 
+def _import_webfetch():
+    import hola.tools.webfetch
+
+def _import_websearch():
+    try:
+        import hola.tools.websearch
+    except ImportError as e:
+        print(f'Error importing websearch: {e}')
+
 def resolve_tools_arg(tools_arg: str | None) -> list[ToolDefinition] | None:
     """Resolve a tools argument string to ToolDefinitions.
-
-    A value of '*' returns all registered tools. Otherwise split on
-    commas, validating each name against the registry. If a name is
-    invalid, an error prints valid tool names and returns `None`.
+        A value of '*' returns all registered tools. Otherwise split on
+        commas, validating each name against the registry. If a name is
+        invalid, an error prints valid tool names and returns `None`.
     """
+    optional_tools = {
+        'websearch': _import_websearch,
+        'webfetch': _import_webfetch,
+    }
     if not tools_arg:
         return None
     if tools_arg == '*':
@@ -77,8 +88,16 @@ def resolve_tools_arg(tools_arg: str | None) -> list[ToolDefinition] | None:
     tool_names = [name.strip() for name in tools_arg.split(',') if name.strip()]
     tools: list[ToolDefinition] = []
     for name in tool_names:
+        if name in optional_tools:
+            optional_tools[name]()
         td = get_tool(name)
         if td is None:
+            if name in optional_tools:
+                print(
+                    f'Failed to import optional tool {name}; likely missing an '
+                    'optional dependency. Aborting.'
+                )
+                return None
             valid_tools = [t.name for t in list_tools()]
             valid_list = ', '.join(valid_tools)
             print(f"Error: unknown tool '{name}'. Valid tools: {valid_list}")

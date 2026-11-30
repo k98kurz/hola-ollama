@@ -291,8 +291,19 @@ def _validate_args(args: dict[str, Any], schema: dict[str, Any]) -> None:
         param_schema = properties[key]
         expected_type = param_schema.get("type")
 
+        if value is None and param_schema.get("nullable"):
+            continue
+
         if expected_type is None:
             continue
+
+        if  (   expected_type in ("integer", "number")
+                and isinstance(value, bool)
+            ):
+            raise ToolExecutionError(
+                f"Invalid type for argument `{key}`: expected "
+                f"{expected_type}, got bool"
+            )
 
         if expected_type == "string" and not isinstance(value, str):
             raise ToolExecutionError(
@@ -466,6 +477,10 @@ async def _convert_arguments_for_tool(
         if key in params:
             param_schema = params[key]
             param_type = param_schema.get("type")
+
+            if value is None:
+                converted[key] = None
+                continue
 
             if param_type == "string":
                 converted[key] = _convert_type(value, str)
