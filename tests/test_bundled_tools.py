@@ -342,6 +342,126 @@ class TestGrep(TestSessionBase):
 
         asyncio.run(test())
 
+    def test_grep_pagination(self):
+        async def test():
+            self.permit(self.session.dbsession.cwd)
+
+            test_file = Path(self.session.dbsession.cwd) / "many.txt"
+            test_file.write_text(
+                "\n".join(f"match {i}" for i in range(10)))
+
+            async def page(offset, limit):
+                call = ToolCall(
+                    function=ToolCallFunction(
+                        name="grep",
+                        arguments={
+                            "pattern": "match", "path": "many.txt",
+                            "offset": offset, "limit": limit,
+                        },
+                    ),
+                )
+                return await execute_tool_call(call, self.session)
+
+            first = await page(0, 3)
+            second = await page(3, 3)
+            tail = await page(9, 3)
+
+            assert first == ["match 0", "match 1", "match 2"]
+            assert second == ["match 3", "match 4", "match 5"]
+            assert tail == ["match 9"]
+
+            test_file.unlink()
+
+        asyncio.run(test())
+
+    def test_grep_limit(self):
+        async def test():
+            self.permit(self.session.dbsession.cwd)
+
+            test_file = Path(self.session.dbsession.cwd) / "big.txt"
+            test_file.write_text(
+                "\n".join(f"line {i} hit" for i in range(250)))
+
+            call_default = ToolCall(
+                function=ToolCallFunction(
+                    name="grep",
+                    arguments={"pattern": "hit", "path": "big.txt"},
+                ),
+            )
+            assert len(await execute_tool_call(call_default, self.session)) == 200
+
+            call_small = ToolCall(
+                function=ToolCallFunction(
+                    name="grep",
+                    arguments={
+                        "pattern": "hit", "path": "big.txt", "limit": 5
+                    },
+                ),
+            )
+            assert len(await execute_tool_call(call_small, self.session)) == 5
+
+            test_file.unlink()
+
+        asyncio.run(test())
+
+    def test_grep_invalid_offset_limit(self):
+        async def test():
+            self.permit(self.session.dbsession.cwd)
+            test_file = Path(self.session.dbsession.cwd) / "test.txt"
+            test_file.write_text("hello world")
+
+            for bad in ({"limit": 0}, {"offset": -1}, {"offset": 1, "limit": 0}):
+                call = ToolCall(
+                    function=ToolCallFunction(
+                        name="grep",
+                        arguments={"pattern": "hello", "path": "test.txt", **bad},
+                    ),
+                )
+                with self.assertRaises(ToolExecutionError) as cm:
+                    await execute_tool_call(call, self.session)
+                assert "offset" in str(cm.exception).lower()
+
+            test_file.unlink()
+
+        asyncio.run(test())
+
+    def test_grep_binary_skipped(self):
+        async def test():
+            self.permit(self.session.dbsession.cwd)
+            test_file = Path(self.session.dbsession.cwd) / "blob.bin"
+            test_file.write_bytes(b"\x00\x01hello\x00world\x00")
+
+            call = ToolCall(
+                function=ToolCallFunction(
+                    name="grep",
+                    arguments={"pattern": "hello", "path": "blob.bin"},
+                ),
+            )
+            assert await execute_tool_call(call, self.session) == []
+
+            test_file.unlink()
+
+        asyncio.run(test())
+
+    def test_grep_data_context(self):
+        async def test():
+            data = ["a", "b", "needle", "c", "d"]
+
+            async def run(**extra):
+                call = ToolCall(
+                    function=ToolCallFunction(
+                        name="grep",
+                        arguments={"pattern": "needle", "data": data, **extra},
+                    ),
+                )
+                return await execute_tool_call(call, self.session)
+
+            assert await run(B=2) == ["a", "b", "needle"]
+            assert await run(A=1) == ["needle", "c"]
+            assert await run(A=1, B=1) == ["b", "needle", "c"]
+
+        asyncio.run(test())
+
 
 class TestRead(TestSessionBase):
     def test_read_success(self):
@@ -1134,6 +1254,11 @@ class TestAppend(TestSessionBase):
 
 
 class TestFind(TestSessionBase):
+    def tearDown(self):
+        super().tearDown()
+        for name in ("cycdir", "symdir"):
+            shutil.rmtree(Path.cwd() / name, ignore_errors=True)
+
     def test_find_all(self):
         async def test():
             self.permit(self.session.dbsession.cwd)
@@ -1306,6 +1431,81 @@ class TestFind(TestSessionBase):
             self.assertNotIn("subdir/file.txt", result)
 
             shutil.rmtree(test_dir)
+
+        asyncio.run(test())
+
+    def test_find_symlink_cycle(self):
+        async def test():
+            self.permit(self.session.dbsession.cwd)
+
+            cyc_dir = Path(self.session.dbsession.cwd) / "cycdir"
+            cyc_dir.mkdir()
+            (cyc_dir / "loop").symlink_to(cyc_dir)
+
+            call = ToolCall(
+                function=ToolCallFunction(
+                    name="find",
+                    arguments={"path": "cycdir"},
+                ),
+            )
+            result = await execute_tool_call(call, self.session)
+            assert result == ["loop"]
+
+        asyncio.run(test())
+
+    def test_find_symlinks(self):
+        async def test():
+            self.permit(self.session.dbsession.cwd)
+
+            sym_dir = Path(self.session.dbsession.cwd) / "symdir"
+            sym_dir.mkdir()
+            (sym_dir / "file.txt").write_text("content")
+            (sym_dir / "subdir").mkdir()
+            (sym_dir / "subdir" / "inner.txt").write_text("content")
+            (sym_dir / "link_file").symlink_to(sym_dir / "file.txt")
+            (sym_dir / "link_dir").symlink_to(sym_dir / "subdir")
+            (sym_dir / "broken").symlink_to(sym_dir / "missing")
+
+            call_links = ToolCall(
+                function=ToolCallFunction(
+                    name="find",
+                    arguments={"path": "symdir", "type": "l"},
+                ),
+            )
+            result = await execute_tool_call(call_links, self.session)
+            assert sorted(result) == [
+                "broken", "link_dir", "link_file",
+            ]
+
+            call_files = ToolCall(
+                function=ToolCallFunction(
+                    name="find",
+                    arguments={"path": "symdir", "type": "f"},
+                ),
+            )
+            result = await execute_tool_call(call_files, self.session)
+            assert sorted(result) == ["file.txt", "subdir/inner.txt"]
+
+            call_dirs = ToolCall(
+                function=ToolCallFunction(
+                    name="find",
+                    arguments={"path": "symdir", "type": "d"},
+                ),
+            )
+            result = await execute_tool_call(call_dirs, self.session)
+            assert sorted(result) == ["subdir"]
+
+            call_all = ToolCall(
+                function=ToolCallFunction(
+                    name="find",
+                    arguments={"path": "symdir"},
+                ),
+            )
+            result = await execute_tool_call(call_all, self.session)
+            assert sorted(result) == [
+                "broken", "file.txt", "link_dir", "link_file",
+                "subdir", "subdir/inner.txt",
+            ]
 
         asyncio.run(test())
 

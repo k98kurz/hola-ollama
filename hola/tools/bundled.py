@@ -2,10 +2,15 @@
 Bundled tools for agent filesystem and memory interaction.
 """
 
+from collections import deque
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import TextIO
 from hola.errors import PermissionDeniedError, ToolExecutionError
 from hola.tools.core import tool
 from hola.types import SessionProtocol
+import asyncio
+import io
 import shutil
 import stat
 import time
@@ -21,8 +26,15 @@ def recall(key: str, session: SessionProtocol) -> object:
     return session.recall(key)
 
 
-@tool(name="read", description="Read file contents as text")
-def read(path: str, session: SessionProtocol) -> str:
+@tool(
+    name="read",
+    description="Read file contents as text; paginate via offset/limit.",
+)
+async def read(
+        path: str, session: SessionProtocol,
+        offset: int = 0, limit: int = 40000,
+    ) -> str:
+    """Read file contents as text with pagination."""
     path_obj = Path(path)
     if not path_obj.is_absolute():
         path_obj = Path(session.cwd) / path_obj
@@ -30,16 +42,51 @@ def read(path: str, session: SessionProtocol) -> str:
     if not session.get_file_permission(path_obj).read:
         raise PermissionDeniedError(f"Read permission denied: {path_obj}")
 
+    if offset < 0 or limit <= 0:
+        raise ToolExecutionError("offset must be >= 0 and limit must be > 0")
+
+    return await asyncio.to_thread(_read, path_obj, offset, limit)
+
+def _read(path_obj: Path, offset: int, limit: int):
+    """Threadable chunked file reader used by the `read` tool."""
     try:
-        return path_obj.read_text(errors='strict')
+        f = open(path_obj, 'rb')
     except FileNotFoundError:
         raise ToolExecutionError(f"File not found: {path_obj}")
     except PermissionError:
         raise PermissionDeniedError(f"Permission denied: {path_obj}")
 
+    try:
+        sample = f.read(256)
+        f.seek(0)
+        if b'\x00' in sample:
+            raise ToolExecutionError(
+                f"read: file appears to be binary, not text: {path_obj}"
+            )
+        try:
+            sample.decode('utf-8')
+        except UnicodeDecodeError as e:
+            if e.reason != 'unexpected end of data':
+                raise ToolExecutionError(
+                    f"read: file appears to be binary, not text: {path_obj}"
+                )
+
+        reader = io.TextIOWrapper(
+            f, encoding='utf-8', errors='surrogateescape', newline=None
+        )
+        chunk_idx = offset // limit
+        pos = offset % limit
+        for _ in range(chunk_idx):
+            reader.read(limit)
+        if pos:
+            reader.read(pos)
+        return reader.read(limit)
+    finally:
+        f.close()
+
 
 @tool(name="write", description="Write content to file")
-def write(path: str, content: str, session: SessionProtocol) -> None:
+async def write(path: str, content: str, session: SessionProtocol) -> None:
     path_obj = Path(path)
     if not path_obj.is_absolute():
         path_obj = Path(session.cwd) / path_obj
@@ -53,11 +100,11 @@ def write(path: str, content: str, session: SessionProtocol) -> None:
         raise PermissionDeniedError(f"Write permission denied: {path_obj}")
 
     path_obj.parent.mkdir(parents=True, exist_ok=True)
-    path_obj.write_text(content)
+    await asyncio.to_thread(path_obj.write_text, content)
 
 
 @tool(name="rm", description="Remove file or directory")
-def rm(path: str, session: SessionProtocol, r: bool = False) -> None:
+async def rm(path: str, session: SessionProtocol, r: bool = False) -> None:
     path_obj = Path(path)
     if not path_obj.is_absolute():
         path_obj = Path(session.cwd) / path_obj
@@ -68,6 +115,10 @@ def rm(path: str, session: SessionProtocol, r: bool = False) -> None:
     if not session.get_file_permission(path_obj).write:
         raise PermissionDeniedError(f"Write permission denied: {path_obj}")
 
+    await asyncio.to_thread(_rm, path_obj, r)
+
+def _rm(path_obj: Path, r: bool) -> None:
+    """Threadable removal helper used by the `rm` tool."""
     if path_obj.is_file():
         path_obj.unlink()
     elif path_obj.is_dir():
@@ -83,7 +134,7 @@ def rm(path: str, session: SessionProtocol, r: bool = False) -> None:
 
 
 @tool(name="mv", description="Move/rename file or directory")
-def mv(src: str, dst: str, session: SessionProtocol) -> None:
+async def mv(src: str, dst: str, session: SessionProtocol) -> None:
     src_obj = Path(src)
     dst_obj = Path(dst)
 
@@ -108,11 +159,11 @@ def mv(src: str, dst: str, session: SessionProtocol) -> None:
     if not src_obj.exists():
         raise ToolExecutionError(f"Source not found: {src_obj}")
 
-    shutil.move(src_obj, dst_obj)
+    await asyncio.to_thread(shutil.move, src_obj, dst_obj)
 
 
 @tool(name="cp", description="Copy file or directory")
-def cp(src: str, dst: str, session: SessionProtocol, r: bool = False) -> None:
+async def cp(src: str, dst: str, session: SessionProtocol, r: bool = False) -> None:
     src_obj = Path(src)
     dst_obj = Path(dst)
 
@@ -138,184 +189,264 @@ def cp(src: str, dst: str, session: SessionProtocol, r: bool = False) -> None:
         raise ToolExecutionError(f"Source not found: {src_obj}")
 
     if src_obj.is_file():
-        shutil.copy2(src_obj, dst_obj)
+        await asyncio.to_thread(shutil.copy2, src_obj, dst_obj)
     elif src_obj.is_dir():
         if r:
-            shutil.copytree(src_obj, dst_obj)
+            await asyncio.to_thread(shutil.copytree, src_obj, dst_obj)
         else:
             raise ToolExecutionError(
                 f"Directory copy requires -r flag: {src_obj}"
             )
 
 
-@tool(name="grep", description="Search for pattern in files or data")
-def grep(
-        pattern: str,
-        path: str = ".",
+@tool(
+    name="grep",
+    description=(
+        "Search for a pattern in files or data. Returns matching lines "
+        "(plus optional context lines). Paginate results with offset "
+        "and limit."
+    ),
+)
+async def grep(
+        pattern: str, session: SessionProtocol, path: str = ".",
         data: str | list | dict | None = None,
-        session: SessionProtocol = None,
-        r: bool = False,
-        n: bool = False,
-        rn: bool = False,
-        A: int = 0,
-        B: int = 0,
+        r: bool = False, n: bool = False, rn: bool = False,
+        A: int = 0, B: int = 0, offset: int = 0, limit: int = 200,
     ) -> list[str]:
-    results = []
+    if offset < 0 or limit <= 0:
+        raise ToolExecutionError(
+            "offset must be >= 0 and limit must be > 0"
+        )
+
+    number = n or rn
+    a = max(A, 0)
+    b = max(B, 0)
 
     if data is not None:
-        search_data = data
-        if isinstance(search_data, list):
-            search_data = "\n".join(str(item) for item in search_data)
-        elif isinstance(search_data, dict):
-            search_data = str(search_data)
-        elif not isinstance(search_data, str):
-            search_data = str(search_data)
+        return await asyncio.to_thread(
+            _grep_data, data, pattern, number, a, b, offset, limit
+        )
 
-        lines = search_data.split("\n")
-        for line_num, line in enumerate(lines):
-            if pattern in line:
-                if n or rn:
-                    results.append(f"{line_num + 1}:{line}")
-                else:
-                    results.append(line)
+    path_obj = Path(path)
+    if not path_obj.is_absolute():
+        path_obj = Path(session.cwd) / path_obj
 
-                if A > 0:
-                    for i in range(1, A + 1):
-                        if line_num + i < len(lines):
-                            if n or rn:
-                                results.append(
-                                    f"{line_num + i + 1}-{lines[line_num + i]}"
-                                )
-                            else:
-                                results.append(lines[line_num + i])
+    if not session.get_file_permission(path_obj).read:
+        raise PermissionDeniedError(f"Read permission denied: {path_obj}")
 
-                if B > 0:
-                    for i in range(1, B + 1):
-                        if line_num - i >= 0:
-                            if n or rn:
-                                results.append(
-                                    f"{line_num - i + 1}-{lines[line_num - i]}"
-                                )
-                            else:
-                                results.append(lines[line_num - i])
-    else:
-        path_obj = Path(path)
-        if not path_obj.is_absolute():
-            path_obj = Path(session.cwd) / path_obj
+    if not path_obj.exists():
+        raise ToolExecutionError(f"Path not found: {path_obj}")
 
-        if not session.get_file_permission(path_obj).read:
-            raise PermissionDeniedError(f"Read permission denied: {path_obj}")
+    gen = _grep_files_gen(pattern, path_obj, r, number, a, b, session)
+    return await asyncio.to_thread(_collect, gen, offset, limit)
 
-        if not path_obj.exists():
-            raise ToolExecutionError(f"Path not found: {path_obj}")
+def _grep_data(
+        data: str | list | dict, pattern: str, number: bool,
+        a: int, b: int, offset: int, limit: int,
+    ) -> list[str]:
+    """Threadable in-memory grep helper used by the `grep` tool."""
+    search_data = data
+    if isinstance(search_data, list):
+        search_data = "\n".join(str(item) for item in search_data)
+    elif not isinstance(search_data, str):
+        search_data = str(search_data)
 
-        if path_obj.is_file():
-            files_to_search = [path_obj]
-        elif path_obj.is_dir():
-            if not r:
-                files_to_search = [
-                    p for p in path_obj.iterdir()
-                    if p.is_file() and session.get_file_permission(p).read
-                ]
-            else:
-                files_to_search = []
+    match_fmt, ctx_fmt = _make_formatters(False, "", number)
+    pairs = enumerate(search_data.split("\n"))
+    return _collect(
+        _stream_matches(pairs, pattern, a, b, match_fmt, ctx_fmt),
+        offset, limit,
+    )
 
-                def collect_files(dir_path: Path) -> None:
-                    for entry in dir_path.iterdir():
-                        if not session.get_file_permission(entry).read:
-                            continue
-                        if entry.is_file():
-                            files_to_search.append(entry)
-                        elif entry.is_dir():
-                            collect_files(entry)
+def _make_formatters(
+        use_prefix: bool, rel_path: str, number: bool
+    ) -> tuple[Callable[[str, int], str], Callable[[str, int], str]]:
+    """Return `(match, context)` formatters. Each takes `(line,
+        zero_based_index)` and renders one result string, optionally
+        prefixing the relative path and the line number.
+    """
+    def match_fmt(line: str, idx: int) -> str:
+        if use_prefix:
+            return (
+                f"{rel_path}:{idx + 1}:{line}" if number
+                else f"{rel_path}:{line}"
+            )
+        return f"{idx + 1}:{line}" if number else line
 
-                collect_files(path_obj)
-        else:
-            return results
+    def ctx_fmt(line: str, idx: int) -> str:
+        if use_prefix:
+            return (
+                f"{rel_path}:{idx + 1}-{line}" if number
+                else f"{rel_path}:{line}"
+            )
+        return f"{idx + 1}-{line}" if number else line
 
-        for file_path in files_to_search:
-            try:
-                content = file_path.read_text()
-            except (PermissionError, UnicodeDecodeError):
+    return match_fmt, ctx_fmt
+
+def _enumerate_lines(handle: TextIO) -> Iterator[tuple[int, str]]:
+    """Yield `(index, line)` pairs from an open text handle, stripping
+        trailing newlines but never loading the whole file at once.
+    """
+    for idx, line in enumerate(handle):
+        yield (idx, line.rstrip("\n"))
+
+def _stream_matches(
+        pairs: Iterator[tuple[int, str]], pattern: str, a: int, b: int,
+        match_fmt: Callable[[str, int], str],
+        ctx_fmt: Callable[[str, int], str]
+    ) -> Iterator[str]:
+    """Stream formatted result lines for matches in `pairs`, emitting
+        `b` before-context and `a` after-context lines per match. Uses
+        bounded buffers so no full file is held in memory.
+    """
+    before: deque[tuple[int, str]] = deque(maxlen=b)
+    window: deque[tuple[int, str]] = deque()
+
+    def pull() -> bool:
+        try:
+            window.append(next(pairs))
+            return True
+        except StopIteration:
+            return False
+
+    while True:
+        if not window and not pull():
+            break
+        idx, line = window.popleft()
+        if pattern not in line:
+            before.append((idx, line))
+            continue
+        for cidx, cline in before:
+            yield ctx_fmt(cline, cidx)
+        yield match_fmt(line, idx)
+        taken = 0
+        while taken < a and (len(window) > taken or pull()):
+            widx, wline = window[taken]
+            yield ctx_fmt(wline, widx)
+            taken += 1
+        before.append((idx, line))
+
+def _collect(
+        gen: Iterator[str], offset: int, limit: int
+    ) -> list[str]:
+    """Materialize `gen` into a list, skipping the first `offset`
+        entries and stopping once `limit` entries are gathered.
+    """
+    out: list[str] = []
+    skipped = 0
+    try:
+        for entry in gen:
+            if skipped < offset:
+                skipped += 1
                 continue
+            out.append(entry)
+            if len(out) >= limit:
+                return out
+    finally:
+        gen.close()
+    return out
 
-            lines = content.split("\n")
+def _iter_files(
+        path_obj: Path, recursive: bool, session: SessionProtocol
+    ) -> Iterator[Path]:
+    """Lazily yield readable files under `path_obj`, walking directories
+        recursively only when `recursive` is set. The walk is abandoned
+        when the consuming generator is closed.
+    """
+    if path_obj.is_file():
+        yield path_obj
+        return
+    if not path_obj.is_dir():
+        return
+    if recursive:
+        yield from _walk_files(path_obj, session)
+        return
+    try:
+        entries = sorted(path_obj.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if entry.is_file() and session.get_file_permission(entry).read:
+            yield entry
 
-            if len(files_to_search) == 1:
-                use_prefix = False
-                relative_path = file_path.name
-            else:
-                use_prefix = True
-                relative_path = str(file_path.relative_to(path_obj))
+def _walk_files(dir_path: Path, session: SessionProtocol) -> Iterator[Path]:
+    """Lazily yield readable files beneath `dir_path` (depth-first)."""
+    stack = [dir_path]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = sorted(current.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not session.get_file_permission(entry).read:
+                continue
+            if entry.is_file():
+                yield entry
+            elif entry.is_dir():
+                stack.append(entry)
 
-            for line_num, line in enumerate(lines):
-                if pattern in line:
-                    match_index = len(results)
+def _open_text(file_path: Path) -> TextIO | None:
+    """Open a file for grepping, returning `None` for binary or
+        unreadable files so the caller skips them.
+    """
+    try:
+        handle = open(
+            file_path, "r", encoding="utf-8", errors="surrogateescape"
+        )
+    except (PermissionError, OSError):
+        return None
+    try:
+        sample = handle.read(256)
+        if "\x00" in sample:
+            handle.close()
+            return None
+        handle.seek(0)
+    except (OSError, UnicodeDecodeError, ValueError):
+        handle.close()
+        return None
+    return handle
 
-                    if use_prefix:
-                        if n or rn:
-                            results.append(f"{relative_path}:{line_num + 1}:{line}")
-                        else:
-                            results.append(f"{relative_path}:{line}")
-                    else:
-                        if n or rn:
-                            results.append(f"{line_num + 1}:{line}")
-                        else:
-                            results.append(line)
+def _grep_file_gen(
+        handle: TextIO, pattern: str, a: int, b: int,
+        match_fmt: Callable[[str, int], str],
+        ctx_fmt: Callable[[str, int], str]
+    ) -> Iterator[str]:
+    """Yield formatted result lines for a single open text `handle`."""
+    try:
+        for entry in _stream_matches(
+                _enumerate_lines(handle), pattern, a, b, match_fmt, ctx_fmt
+            ):
+            yield entry
+    finally:
+        handle.close()
 
-                    if A > 0:
-                        for i in range(1, A + 1):
-                            if line_num + i < len(lines):
-                                if use_prefix:
-                                    if n or rn:
-                                        results.append(
-                                            f"{relative_path}:{line_num + i + 1}-"
-                                            f"{lines[line_num + i]}"
-                                        )
-                                    else:
-                                        results.append(
-                                            f"{relative_path}:{lines[line_num + i]}"
-                                        )
-                                else:
-                                    if n or rn:
-                                        results.append(
-                                            f"{line_num + i + 1}-"
-                                            f"{lines[line_num + i]}"
-                                        )
-                                    else:
-                                        results.append(lines[line_num + i])
-
-                    if B > 0:
-                        context_lines = []
-                        for i in range(1, B + 1):
-                            if line_num - i >= 0:
-                                if use_prefix:
-                                    if n or rn:
-                                        context_lines.append(
-                                            f"{relative_path}:{line_num - i + 1}-"
-                                            f"{lines[line_num - i]}"
-                                        )
-                                    else:
-                                        context_lines.append(
-                                            f"{relative_path}:{lines[line_num - i]}"
-                                        )
-                                else:
-                                    if n or rn:
-                                        context_lines.append(
-                                            f"{line_num - i + 1}-"
-                                            f"{lines[line_num - i]}"
-                                        )
-                                    else:
-                                        context_lines.append(lines[line_num - i])
-                        results[match_index:match_index] = context_lines
-
-    return results
+def _grep_files_gen(
+        pattern: str, path_obj: Path, recursive: bool, number: bool,
+        a: int, b: int, session: SessionProtocol
+    ) -> Iterator[str]:
+    """Yield formatted result lines across all matching files under
+        `path_obj`. The walk halts when the consumer closes this
+        generator (early stop once the page is filled).
+    """
+    use_prefix = path_obj.is_dir()
+    for file_path in _iter_files(path_obj, recursive, session):
+        rel = (
+            str(file_path.relative_to(path_obj))
+            if use_prefix else file_path.name
+        )
+        match_fmt, ctx_fmt = _make_formatters(use_prefix, rel, number)
+        handle = _open_text(file_path)
+        if handle is None:
+            continue
+        for entry in _grep_file_gen(handle, pattern, a, b, match_fmt, ctx_fmt):
+            yield entry
 
 
 @tool(name="ls", description="List files in directory")
-def ls(
+async def ls(
+        session: SessionProtocol,
         path: str = ".",
-        session: SessionProtocol = None,
         l: bool = False,
         a: bool = False,
         R: bool = False,
@@ -336,6 +467,12 @@ def ls(
     if not path_obj.is_dir():
         raise ToolExecutionError(f"Not a directory: {path_obj}")
 
+    return await asyncio.to_thread(_ls, path_obj, l, a, R, t, S, r)
+
+def _ls(
+        path_obj: Path, l: bool, a: bool, R: bool, t: bool, S: bool, r: bool,
+    ) -> list[str]:
+    """Threadable directory listing helper used by the `ls` tool."""
     results = []
 
     def list_directory(dir_path: Path, prefix: str = "") -> None:
@@ -363,7 +500,9 @@ def ls(
                     )
                     results.append(f"{perms}  {size:6d}  {mtime}  {entry.name}")
                 except OSError:
-                    results.append(f"??????????  ??????  ?????????  {entry.name}")
+                    results.append(
+                        f"??????????  ??????  ?????????  {entry.name}"
+                    )
             else:
                 results.append(entry.name)
 
@@ -384,7 +523,7 @@ def ls(
 
 
 @tool(name="edit", description="Replace text in file")
-def edit(
+async def edit(
         path: str,
         old_string: str,
         new_string: str,
@@ -402,6 +541,13 @@ def edit(
     if not session.get_file_permission(path_obj).write:
         raise PermissionDeniedError(f"Write permission denied: {path_obj}")
 
+    await asyncio.to_thread(_edit, path_obj, old_string, new_string, count, skip)
+
+def _edit(
+        path_obj: Path, old_string: str, new_string: str,
+        count: int, skip: int,
+    ) -> None:
+    """Threadable text replacement helper used by the `edit` tool."""
     try:
         content = path_obj.read_text(errors='strict')
     except FileNotFoundError:
@@ -431,7 +577,7 @@ def edit(
 
 
 @tool(name="append", description="Append content to file")
-def append(path: str, content: str, session: SessionProtocol) -> None:
+async def append(path: str, content: str, session: SessionProtocol) -> None:
     path_obj = Path(path)
     if not path_obj.is_absolute():
         path_obj = Path(session.cwd) / path_obj
@@ -445,6 +591,10 @@ def append(path: str, content: str, session: SessionProtocol) -> None:
             f"Write permission denied for parent: {path_obj.parent}"
         )
 
+    await asyncio.to_thread(_append, path_obj, content)
+
+def _append(path_obj: Path, content: str) -> None:
+    """Threadable append helper used by the `append` tool."""
     path_obj.parent.mkdir(parents=True, exist_ok=True)
 
     with open(path_obj, "a") as f:
@@ -452,9 +602,9 @@ def append(path: str, content: str, session: SessionProtocol) -> None:
 
 
 @tool(name="find", description="Find files matching criteria")
-def find(
+async def find(
+        session: SessionProtocol,
         path: str = ".",
-        session: SessionProtocol = None,
         name: str | None = None,
         type: str | None = None,
         mindepth: int = 0,
@@ -473,6 +623,15 @@ def find(
     if not path_obj.is_dir():
         raise ToolExecutionError(f"Not a directory: {path_obj}")
 
+    return await asyncio.to_thread(
+        _find, path_obj, name, type, mindepth, maxdepth, session
+    )
+
+def _find(
+        path_obj: Path, name: str | None, type: str | None,
+        mindepth: int, maxdepth: int | None, session: SessionProtocol,
+    ) -> list[str]:
+    """Threadable file-finder helper used by the `find` tool."""
     results = []
 
     def scan_directory(dir_path: Path, current_depth: int, prefix: str = "") -> None:
@@ -481,12 +640,12 @@ def find(
                 continue
 
             entry_type = None
-            if entry.is_file():
+            if entry.is_symlink():
+                entry_type = "l"
+            elif entry.is_file():
                 entry_type = "f"
             elif entry.is_dir():
                 entry_type = "d"
-            elif entry.is_symlink():
-                entry_type = "l"
 
             relative_path = prefix + entry.name
 
@@ -495,7 +654,7 @@ def find(
                     if type is None or entry_type == type:
                         results.append(relative_path)
 
-            if entry.is_dir():
+            if entry_type == "d":
                 new_prefix = relative_path + "/"
                 if maxdepth is None or current_depth + 1 <= maxdepth:
                     scan_directory(entry, current_depth + 1, new_prefix)

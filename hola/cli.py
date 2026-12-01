@@ -176,6 +176,11 @@ def main() -> None:
         action='store_true',
         help='Use XML workaround chat adapter'
     )
+    chat_parser.add_argument(
+        '--global-config',
+        action='store_true',
+        help='Use the global config directory instead of the local one',
+    )
 
     # Add subcommands
     subparsers.add_parser(
@@ -247,7 +252,8 @@ def main() -> None:
             asyncio.run(
                 run_chat(
                     host, model, args.system, args.api_key, show_thinking, tools,
-                    use_ollama=args.ollama, use_xml=args.xml
+                    use_ollama=args.ollama, use_xml=args.xml,
+                    global_config=args.global_config,
                 )
             )
         except KeyboardInterrupt:
