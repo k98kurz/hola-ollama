@@ -203,12 +203,13 @@ class TestRecursiveLineChecker(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()),
                 contextlib.redirect_stderr(io.StringIO()),
             ):
-            hard, soft, ws, skipped = linechecker.run(
+            hard, soft, ws, docstring, skipped = linechecker.run(
                 str(self.root), recursive=True, excludes=['excl']
             )
         assert hard == 2, hard
         assert soft == 0, soft
         assert ws == 0, ws
+        assert docstring == 0, docstring
         assert skipped == 1, skipped
 
     def test_cli_recursive_exit_codes(self):

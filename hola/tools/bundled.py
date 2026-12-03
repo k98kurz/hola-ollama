@@ -26,6 +26,18 @@ def recall(key: str, session: SessionProtocol) -> object:
     return session.recall(key)
 
 
+@tool(name="list_memories", description="List all memory keys in session")
+def list_memories(session: SessionProtocol) -> list[str]:
+    return session.list_memories()
+
+
+@tool(name="forget", description="Delete a memory by key")
+def forget(key: str, session: SessionProtocol) -> str:
+    if session.forget(key):
+        return f"Memory '{key}' deleted."
+    return f"No memory found for key '{key}'."
+
+
 @tool(
     name="read",
     description="Read file contents as text; paginate via offset/limit.",

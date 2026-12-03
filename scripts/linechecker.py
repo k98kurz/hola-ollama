@@ -18,6 +18,26 @@ DEFAULT_EXCLUDES = {
 }
 
 
+def significant_type(
+        tokens: list, idx: int, *,
+        reverse: bool = False
+    ) -> int | None:
+    """Return the type of the nearest significant token to
+        `tokens[idx]`.
+    """
+    step = -1 if reverse else 1
+    skip = {
+        tokenize.NL, tokenize.COMMENT, tokenize.INDENT,
+        tokenize.DEDENT, tokenize.ENCODING
+    }
+    j = idx + step
+    while 0 <= j < len(tokens):
+        if tokens[j].type not in skip:
+            return tokens[j].type
+        j += step
+    return None
+
+
 def get_docstring_limits(source: str) -> dict[int, int]:
     """Map docstring line numbers to their length limit.
         Single-line docstrings get the relaxed limit; lines spanned by
@@ -30,25 +50,6 @@ def get_docstring_limits(source: str) -> dict[int, int]:
         print(f"Warning: could not tokenize source ({e}); "
               f"treating all lines as code", file=sys.stderr)
         return docstring_limits
-
-    def significant_type(
-            tokens: list, idx: int, *,
-            reverse: bool = False
-        ) -> int | None:
-        """Return the type of the nearest significant token to
-            `tokens[idx]`.
-        """
-        step = -1 if reverse else 1
-        skip = {
-            tokenize.NL, tokenize.COMMENT, tokenize.INDENT,
-            tokenize.DEDENT, tokenize.ENCODING
-        }
-        j = idx + step
-        while 0 <= j < len(tokens):
-            if tokens[j].type not in skip:
-                return tokens[j].type
-            j += step
-        return None
 
     for i, tok in enumerate(tokens):
         if tok.type != tokenize.STRING:
@@ -66,6 +67,70 @@ def get_docstring_limits(source: str) -> dict[int, int]:
                 for line_num in range(tok.start[0], tok.end[0] + 1):
                     docstring_limits[line_num] = MULTILINE_DOCSTRING_LIMIT
     return docstring_limits
+
+
+def check_docstring_format(source: str) -> list[tuple[int, str]]:
+    """Check docstrings for style violations.
+        Returns a list of (line_number, message) tuples for empty lines,
+        improperly indented continuation lines, and "Arg: "/"Returns: "
+        lists within docstrings.
+    """
+    issues: list[tuple[int, str]] = []
+    lines = source.splitlines()
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return issues
+
+    for i, tok in enumerate(tokens):
+        if tok.type != tokenize.STRING:
+            continue
+        prev_type = significant_type(tokens, i, reverse=True)
+        next_type = significant_type(tokens, i)
+        if  (   prev_type in (
+                    None, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT
+                )
+                and next_type in (tokenize.NEWLINE, tokenize.ENDMARKER)
+            ):
+            if tok.start[0] == tok.end[0]:
+                stripped = tok.string.strip().lower()
+                if stripped.startswith(
+                        ('"""arg:', '"""args:', '"""argument:',
+                         '"""returns:', '"""return:', "'''arg:",
+                         "'''args:", "'''argument:", "'''returns:",
+                         "'''return:")):
+                    issues.append((tok.start[0],
+                                   "docstring contains 'Arg: '/'Returns: ' list"))
+                continue
+
+            is_module_doc = prev_type is None
+            base_line_idx = tok.start[0] - 1
+            base_line = lines[base_line_idx]
+            base_indent = len(base_line) - len(base_line.lstrip(" \t"))
+            expected_indent = base_indent if is_module_doc else base_indent + 4
+            for line_num in range(tok.start[0] + 1, tok.end[0]):
+                content_line = lines[line_num - 1]
+                stripped = content_line.strip()
+                if stripped == "":
+                    issues.append((line_num, "empty line in docstring"))
+                    continue
+                indent = len(content_line) - len(
+                    content_line.lstrip(" \t")
+                )
+                if indent != expected_indent:
+                    issues.append(
+                        (line_num,
+                         f"improperly indented docstring continuation "
+                         f"(expected {expected_indent} spaces)")
+                    )
+                lower_stripped = stripped.lower()
+                if lower_stripped.startswith(
+                        ("arg:", "args:", "argument:", "returns:", "return:")):
+                    issues.append(
+                        (line_num,
+                         "docstring contains 'Arg: '/'Returns: ' list")
+                    )
+    return issues
 
 
 def analyze_source(
@@ -147,6 +212,7 @@ def print_report(
         hard_violation_lines: list[tuple[int, int, str]],
         soft_warning_lines: list[tuple[int, int, str]],
         whitespace_lines: list[int],
+        docstring_issues: list[tuple[int, str]],
         softmax: int | None,
     ) -> None:
     """Print the report sections and a summary line."""
@@ -168,6 +234,12 @@ def print_report(
             print(f"  Line {line_num}: trailing whitespace detected")
         print()
 
+    if docstring_issues:
+        print("DOCSTRING FORMAT ISSUES:")
+        for line_num, message in docstring_issues:
+            print(f"  Line {line_num}: {message}")
+        print()
+
     summary_parts = []
     if hard_violation_lines:
         summary_parts.append(
@@ -179,6 +251,10 @@ def print_report(
         summary_parts.append(
             f"{len(whitespace_lines)} whitespace issue(s)"
         )
+    if docstring_issues:
+        summary_parts.append(
+            f"{len(docstring_issues)} docstring format issue(s)"
+        )
 
     if summary_parts:
         print(f"SUMMARY: {', '.join(summary_parts)}")
@@ -188,7 +264,7 @@ def print_report(
 
 def print_aggregate_summary(
         checked: int, with_issues: int, total_hard: int, total_soft: int,
-        total_whitespace: int, skipped: int,
+        total_whitespace: int, total_docstring: int, skipped: int,
     ) -> None:
     """Print the aggregate summary for a multi-file run."""
     print()
@@ -201,6 +277,8 @@ def print_aggregate_summary(
         parts.append(f"{total_soft} soft warning(s)")
     if total_whitespace:
         parts.append(f"{total_whitespace} whitespace issue(s)")
+    if total_docstring:
+        parts.append(f"{total_docstring} docstring format issue(s)")
     if parts:
         print(f"TOTAL: {', '.join(parts)}")
     else:
@@ -210,9 +288,10 @@ def print_aggregate_summary(
 def run(
         path: str, recursive: bool = False, excludes: list[str] | None = None,
         hardmax: int = 85, softmax: int | None = None,
-    ) -> tuple[int, int, int, int]:
+    ) -> tuple[int, int, int, int, int]:
     """Check all collected files, printing reports. Returns aggregate
-        (hard_violations, soft_warnings, whitespace_issues, skipped).
+        (hard_violations, soft_warnings, whitespace_issues,
+        docstring_issues, skipped).
     """
     files = collect_files(path, recursive, excludes)
     multi = len(files) > 1
@@ -220,6 +299,7 @@ def run(
     total_hard = 0
     total_soft = 0
     total_whitespace = 0
+    total_docstring = 0
     with_issues = 0
     skipped = 0
 
@@ -235,22 +315,28 @@ def run(
         hard_lines, soft_lines, whitespace_lines = analyze_source(
             source, hardmax, softmax
         )
-        if hard_lines or soft_lines or whitespace_lines:
+        docstring_issues = check_docstring_format(source)
+        if hard_lines or soft_lines or whitespace_lines or docstring_issues:
             with_issues += 1
-        if not multi or hard_lines or soft_lines or whitespace_lines:
+        if not multi or hard_lines or soft_lines or whitespace_lines \
+                or docstring_issues:
             print(f"File: {f}\n")
-            print_report(hard_lines, soft_lines, whitespace_lines, softmax)
+            print_report(
+                hard_lines, soft_lines, whitespace_lines, docstring_issues,
+                softmax,
+            )
 
         total_hard += len(hard_lines)
         total_soft += len(soft_lines)
         total_whitespace += len(whitespace_lines)
+        total_docstring += len(docstring_issues)
 
     if multi:
         print_aggregate_summary(
             len(files) - skipped, with_issues, total_hard, total_soft,
-            total_whitespace, skipped,
+            total_whitespace, total_docstring, skipped,
         )
-    return total_hard, total_soft, total_whitespace, skipped
+    return total_hard, total_soft, total_whitespace, total_docstring, skipped
 
 
 def main() -> None:
@@ -291,7 +377,8 @@ def main() -> None:
 
     args = parser.parse_args()
 
-    hard_violations, soft_warnings, whitespace_issues, skipped = run(
+    hard_violations, soft_warnings, whitespace_issues, docstring_issues, \
+        skipped = run(
         args.path,
         args.recursive,
         args.exclude,
@@ -303,7 +390,7 @@ def main() -> None:
         print(f"Error: {skipped} file(s) could not be read", file=sys.stderr)
         sys.exit(1)
 
-    if hard_violations > 0 or whitespace_issues > 0:
+    if hard_violations > 0 or whitespace_issues > 0 or docstring_issues > 0:
         sys.exit(1)
 
     sys.exit(0)

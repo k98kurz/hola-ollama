@@ -188,6 +188,16 @@ class SessionProtocol(Protocol):
         """Retrieve a value from session memory by key."""
         ...
 
+    def forget(self, key: str) -> bool:
+        """Forget a memorized key-value pair.
+            Returns `True` if deleted, `False` if no memory was found.
+        """
+        ...
+
+    def list_memories(self) -> list[str]:
+        """List all memorized key names."""
+        ...
+
     def add_task(
             self, phase: str, description: str, notes: str | None = None
         ) -> Task:

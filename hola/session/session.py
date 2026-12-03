@@ -452,18 +452,22 @@ class Session:
             return memory.content
         return None
 
-    def forget(self, key: str) -> None:
-        """Forget a memorized key-value pair."""
+    def forget(self, key: str) -> bool:
+        """Forget a memorized key-value pair.
+            Returns `True` if deleted, `False` if no memory was found.
+        """
         memory = self.dbsession.memories().query().equal('name', key).first()
         if memory:
             memory.delete()
+            return True
+        return False
 
-    def list_memories(self) -> dict[str, object]:
-        """List all memorized key-value pairs."""
-        return {
-            mem.name: mem.content
+    def list_memories(self) -> list[str]:
+        """List all memorized key names."""
+        return [
+            mem.name
             for mem in self.dbsession.memories().query().get()
-        }
+        ]
 
     def create_temp_file(
             self, filename: str, content: bytes | str
