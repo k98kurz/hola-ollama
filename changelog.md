@@ -2,17 +2,18 @@
 
 - New: basic CUI harness with async input and console streaming; no external
   dependencies
-- New: provider-neutral `BaseClient` with Ollama client implementation
 - New: Ollama thinking block support in session compaction
 - New: dedicated system for tracking response stats
 - New: synchronous `LRUCache` in `hola.cache`
-- New: CLI `--global-config` flag for the chat harness to use the global
-  config directory (produces non-portable sessions)
+- New memory management tools: `list_memories` and `forget`
 - New optional tools:
   - `websearch` using `ddgs` (optional `hola[websearch]` dependency)
   - `webfetch` using `httpx`, with cached documents, cursor-based paging in
     kilobyte-sized pages, and character-based offsets
+- Refactor: provider-neutral `BaseClient` with `OllamaClient` implementation
 - Changed:
+  - Tool execution now uses a whitelist to prevent execution of registered tools
+    that are not authorized for a given agent/workflow phase
   - The filesystem bundled tools (`read`, `write`, `rm`, `mv`, `cp`, `grep`,
     `ls`, `edit`, `append`, `find`) now run their blocking work off the event
     loop as async tools.
