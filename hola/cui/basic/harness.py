@@ -302,13 +302,13 @@ class ChatHarness:
     async def _open_thought_hook(
             self, transition, context: dict, data: object
         ) -> None:
-        if context.get("stream_thinking"):
+        if context.get("show_thinking"):
             await context["console"].write_stream(f"{GREEN}<thought>{RESET}\n")
 
     async def _close_thought_hook(
             self, transition, context: dict, data: object
         ) -> None:
-        if context.get("stream_thinking"):
+        if context.get("show_thinking"):
             await context["console"].write_stream(f"\n{GREEN}</thought>{RESET}\n")
 
     async def _write_prefix_hook(
@@ -319,7 +319,7 @@ class ChatHarness:
     async def _call_tool_hook(
             self, transition, context: dict, data: object
         ) -> None:
-        if context.get("stream_thinking"):
+        if context.get("stream_response"):
             await context["console"].write_stream("\n")
 
     async def submit(self, text: str) -> None:
@@ -445,6 +445,7 @@ class ChatHarness:
                     self.history.append(Message(
                         role=Role.TOOL,
                         content=str(result),
+                        tool_name=tc.function.name,
                         call_id=tc.call_id,
                     ))
 
@@ -462,14 +463,15 @@ class ChatHarness:
             prefix.
         """
         await self.console.write_line("")
-        stream_thinking = self.show_thinking
+        show_thinking = self.show_thinking
         thinking_parts: list[str] = []
         content_parts: list[str] = []
         tool_calls: list[ToolCall] = []
         last_chunk: ChatResponseChunk | None = None
         fsm = self.response_fsm
         fsm.context["console"] = self.console
-        fsm.context["stream_thinking"] = stream_thinking
+        fsm.context["stream_response"] = self.stream_response
+        fsm.context["show_thinking"] = show_thinking
         fsm.reset()
         stats = ResponseStats()
 
@@ -481,7 +483,7 @@ class ChatHarness:
 
                 if thinking:
                     thinking_parts.append(thinking)
-                if stream_thinking and thinking:
+                if show_thinking and thinking:
                     await fsm.input(ResponseEvent.WRITE_THOUGHT)
                     if fsm.current is ResponseState.THINKING:
                         await self.console.write_stream(thinking)
@@ -605,4 +607,7 @@ class ChatHarness:
                 if m.stats and self.show_stats:
                     await self.console.write_line(f"[stats] {m.stats}\n")
             elif m.role is Role.TOOL and self.verbose:
-                await self.console.write_line(f"{YELLOW}[tool]{RESET} {m.content}\n")
+                await self.console.write_line(
+                    f"{YELLOW}<tool tool_name={m.tool_name} "
+                    f"callid={m.call_id}>{m.content}</tool>{RESET}\n"
+                )

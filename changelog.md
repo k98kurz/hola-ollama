@@ -22,6 +22,8 @@
   - The `grep` tool streams files line-by-line (skipping binary files),
     lazily walks recursive searches, paginates results with `offset`/`limit`
     (default 200), and its `data` search supports `B` (before) context lines.
+  - Added interpolation notes to memory tool descriptions + tuned to reduce errors
+    with Groot 19B as test model
 - Fixes:
   - The `find` tool now classifies symlinks as type `l` instead of as their
     target's type, and no longer recurses through symlinked directories

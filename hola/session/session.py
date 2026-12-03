@@ -257,7 +257,8 @@ class Session:
                 tokens=m.tokens, estimated_tokens=m.estimated_tokens,
                 model=m.model or '', sequence=m.sequence,
                 id=m.id, is_compaction=m.is_compaction,
-                compacted_by=m.compacted_by, call_id=m.call_id,
+                compacted_by=m.compacted_by, tool_name=m.tool_name,
+                call_id=m.call_id,
             )
             for m in results
         ]
@@ -282,7 +283,8 @@ class Session:
             self.sequence = after_sequence
 
     def add_tool_output(
-            self, call_id: str, result: object, phase: str | None = None
+            self, call_id: str, result: object, tool_name: str | None = None,
+            phase: str | None = None
         ) -> None:
         """Set tool output by call ID. Stored as Message with Role.TOOL.
             Phase is optional; when omitted the output is phase-less and
@@ -294,6 +296,7 @@ class Session:
             'sequence': self.sequence,
             'role': Role.TOOL.value,
             'content': '',
+            'tool_name': tool_name,
             'call_id': call_id,
             'phase': phase,
         })
@@ -431,6 +434,7 @@ class Session:
 
     def memorize(self, key: str, value: object) -> None:
         """Memorize a key-value pair."""
+        value_assert('.' not in key, f"Cannot save memory with dot in key ({key}).")
         memory = self.dbsession.memories().query().equal('name', key).first()
 
         if memory:

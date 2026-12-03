@@ -16,9 +16,9 @@ class Message(SqlModel):
     table: str = 'messages'
     id_column: str = 'id'
     columns: tuple[str,] = (
-        'id', 'session_id', 'sequence', 'role', 'model', 'phase', 'call_id',
-        'estimated_tokens', 'tokens', 'content', 'thinking', 'compacted_by',
-        'is_compaction', 'details'
+        'id', 'session_id', 'sequence', 'role', 'model', 'phase', 'tool_name',
+        'call_id', 'estimated_tokens', 'tokens', 'content', 'thinking',
+        'compacted_by', 'is_compaction', 'details'
     )
     id: str
     session_id: str
@@ -26,6 +26,7 @@ class Message(SqlModel):
     role: str | Default['user']
     model: str | None
     phase: str | None
+    tool_name: str | None
     call_id: str | None
     estimated_tokens: int | Default[0]
     tokens: int | Default[0]

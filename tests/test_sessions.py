@@ -443,9 +443,11 @@ class TestSessionDataStorage(unittest.TestCase):
 
     def test_tool_output_phase_and_call_id_mapping(self):
         """Tool outputs accept an optional phase and get_history maps
-            call_id onto the returned message.
+            call_id and tool_name onto the returned message.
         """
-        self.session.add_tool_output("call_phased", {"v": 1}, phase="EXEC")
+        self.session.add_tool_output(
+            "call_phased", {"v": 1}, tool_name="doit", phase="EXEC"
+        )
         self.session.add_tool_output("call_plain", {"v": 2})
 
         phased = self.session.get_history(
@@ -458,6 +460,8 @@ class TestSessionDataStorage(unittest.TestCase):
         by_call = {m.call_id: m for m in all_history if m.call_id}
         assert "call_phased" in by_call, by_call
         assert "call_plain" in by_call, by_call
+        assert by_call["call_phased"].tool_name == "doit", by_call
+        assert by_call["call_plain"].tool_name is None, by_call
 
     def test_ripple_renumber(self):
         """`ripple_renumber` shifts messages at or above a sequence

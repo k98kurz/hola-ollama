@@ -16,22 +16,30 @@ import stat
 import time
 
 
-@tool(name="memorize", description="Store a value in session memory")
-def memorize(key: str, value: object, session: SessionProtocol) -> None:
+_memnote = (
+    "All tools support interpolating memory contents into arguments using "
+    "`${key}`, `${key.path}`, and `${key[idx]}` syntax, e.g. "
+    "`python(\"print('memory: ${key}')\")`."
+)
+
+
+@tool(name="memorize", description=f"Store a value in session memory. {_memnote}")
+def memorize(key: str, value: object, session: SessionProtocol) -> str:
     session.memorize(key, value)
+    return f"{key} memorized"
 
 
-@tool(name="recall", description="Retrieve a value from session memory")
+@tool(name="recall", description=f"Retrieve a whole session memory. {_memnote}")
 def recall(key: str, session: SessionProtocol) -> object:
     return session.recall(key)
 
 
-@tool(name="list_memories", description="List all memory keys in session")
+@tool(name="list_memories", description=f"List all session memory keys. {_memnote}")
 def list_memories(session: SessionProtocol) -> list[str]:
     return session.list_memories()
 
 
-@tool(name="forget", description="Delete a memory by key")
+@tool(name="forget", description="Delete a memory by key.")
 def forget(key: str, session: SessionProtocol) -> str:
     if session.forget(key):
         return f"Memory '{key}' deleted."

@@ -89,6 +89,7 @@ class Message:
     id: str | None = None
     is_compaction: bool = False
     compacted_by: str | None = None
+    tool_name: str | None = None
     call_id: str | None = None
     stats: ResponseStats | None = None
 
@@ -161,6 +162,15 @@ class SessionProtocol(Protocol):
         ) -> None:
         """Clear conversation history, optionally only for a specific
             phase or beyond a specific sequence number.
+        """
+        ...
+
+    def add_tool_output(
+            self, call_id: str, result: object, tool_name: str | None = None,
+            phase: str | None = None
+        ) -> None:
+        """Store a tool result for `call_id` as a tool-role message.
+            `tool_name` and `phase` are optional metadata.
         """
         ...
 
