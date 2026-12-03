@@ -437,10 +437,10 @@ class ChatHarness:
                     except Exception as error:
                         result = f"Tool execution error: {error}"
                     if self.verbose:
-                        await self.console.write_line(
+                        await self.console.write_stream(
                             f"{YELLOW}"
                             f"<tool name={tc.function.name} callid={tc.call_id}>"
-                            f"{result}</tool>{RESET}"
+                            f"{result}</tool>{RESET}\n"
                         )
                     self.history.append(Message(
                         role=Role.TOOL,
