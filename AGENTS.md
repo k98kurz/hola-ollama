@@ -19,7 +19,7 @@ source venv/bin/activate  # REQUIRED before ALL Python commands
 
 # Testing & Building Convention
 
-- Do NOT embed magic strings/values throughout logic. ALWAYS use constants.
+- Do NOT embed magic strings/values throughout control logic.
 - Do NOT assume that every method must be private (prefixed with `_`). ALWAYS use
   ordinary method names unless you have a specific reason not to.
 - When writing ephemeral test code, use a minimum number of print statements to

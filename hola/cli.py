@@ -181,6 +181,13 @@ def main() -> None:
         action='store_true',
         help='Use the global config directory instead of the local one',
     )
+    chat_parser.add_argument(
+        '--log-level',
+        help='Log level for file logging',
+        type=str.lower,
+        choices=['debug', 'info', 'warning', 'error', 'critical'],
+        default=None,
+    )
 
     # Add subcommands
     subparsers.add_parser(
@@ -254,6 +261,7 @@ def main() -> None:
                     host, model, args.system, args.api_key, show_thinking, tools,
                     use_ollama=args.ollama, use_xml=args.xml,
                     global_config=args.global_config,
+                    log_level=args.log_level,
                 )
             )
         except KeyboardInterrupt:

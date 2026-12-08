@@ -177,9 +177,10 @@ class Console:
                     continue
 
                 if char == CTRL_D_EOF:
-                    stdout.write("\n")
-                    stdout.flush()
-                    return None
+                    if not self._line:
+                        stdout.write("\n")
+                        stdout.flush()
+                        return None
 
                 if char == ESC:
                     await self._handle_escape()

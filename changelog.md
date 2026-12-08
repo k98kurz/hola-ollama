@@ -10,6 +10,10 @@
   - `websearch` using `ddgs` (optional `hola[websearch]` dependency)
   - `webfetch` using `httpx`, with cached documents, cursor-based paging in
     kilobyte-sized pages, and character-based offsets
+- New: file logging in `hola.logger`: a rotating `hola.log` in the config
+  directory (default level `ERROR`), with level control via the `--log-level`
+  chat flag and `/log` slash command, plus a `log_method_calls` decorator for
+  debug-level method tracing
 - Refactor: provider-neutral `BaseClient` with `OllamaClient` implementation
 - Changed:
   - Tool execution now uses a whitelist to prevent execution of registered tools
@@ -17,8 +21,8 @@
   - The filesystem bundled tools (`read`, `write`, `rm`, `mv`, `cp`, `grep`,
     `ls`, `edit`, `append`, `find`) now run their blocking work off the event
     loop as async tools.
-  - The `read` tool now paginates via `offset`/`limit` (default 40000) and
-    skips binary files.
+  - The `read` tool now paginates via character-based `offset`/`limit`
+    (default 40000) and skips binary files.
   - The `grep` tool streams files line-by-line (skipping binary files),
     lazily walks recursive searches, paginates results with `offset`/`limit`
     (default 200), and its `data` search supports `B` (before) context lines.

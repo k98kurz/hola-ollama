@@ -4,9 +4,11 @@ from .ainput import (
 from .response_fsm import ResponseFSM, ResponseEvent, ResponseState
 from collections.abc import AsyncGenerator
 from dataclasses import fields
+from logging import getLevelName
 from typing import Awaitable, Callable
 from hola.client import BaseClient
 from hola.errors import type_assert, value_assert
+from hola.logger import get_log_level, log_method_calls, set_log_level
 from hola.prompts.adapters import (
     tool_enabled_chat_adapter, xml_workaround_chat_adapter
 )
@@ -34,6 +36,7 @@ def _param_schema_type(v: dict) -> str:
     return 'any'
 
 
+@log_method_calls
 class ChatHarness:
     """Sequential chat loop fed by an asynchronous input queue."""
     def __init__(
@@ -244,6 +247,30 @@ class ChatHarness:
                 "Verbose enabled" if self.verbose else "Verbose disabled"
             )
 
+        @self.slash(
+            "log", "get or set the log level: /log "
+            "[debug|info|warning|error|critical]"
+        )
+        async def log(text: str):
+            parts = text.split()
+            if len(parts) == 1:
+                name = getLevelName(get_log_level())
+                await self.console.write_line(f"Log level: {name}")
+                return
+            elif len(parts) == 2:
+                try:
+                    set_log_level(parts[1].lower())
+                except ValueError:
+                    pass
+                else:
+                    await self.console.write_line(
+                        f"Log level set to {parts[1].upper()}"
+                    )
+                    return
+            await self.console.write_line(
+                "Usage: /log [debug|info|warning|error|critical]"
+            )
+
         @self.slash("help", "show slash command help")
         @self.slash("?", "show slash command help")
         async def help(text: str):
@@ -292,8 +319,10 @@ class ChatHarness:
                 self.response_fsm.add_transition_hook(
                     transition, self._write_prefix_hook
                 )
-            if  (   transition.from_state is not ResponseState.CALLING_TOOLS
-                    and transition.on_event is ResponseEvent.CALL_TOOL
+            if  (   transition.on_event is ResponseEvent.CALL_TOOL
+                    and transition.from_state in (
+                        ResponseState.THINKING, ResponseState.WRITING_CONTENT
+                    )
                 ):
                 self.response_fsm.add_transition_hook(
                     transition, self._call_tool_hook

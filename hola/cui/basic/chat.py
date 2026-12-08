@@ -7,6 +7,7 @@ API keys, tool selection, and a thinking-mode toggle.
 from . import ChatHarness, Console
 from .ainput import CYAN, RESET
 from hola.client import BaseClient, ClientConfig
+from hola.logger import get_logger, set_log_level
 from hola.ollama import OllamaClient
 from hola.session import Session
 from hola.tools.types import ToolDefinition
@@ -23,9 +24,13 @@ async def run_chat(
         api_key: str | None = None, show_thinking: bool = True,
         tools: list[ToolDefinition] | None = None,
         use_ollama: bool = False, use_xml: bool = False,
-        global_config: bool = False,
+        global_config: bool = False, log_level: str | None = None,
     ) -> None:
     """Run the chat harness until input ends."""
+    get_logger(portable=not global_config)
+    if log_level:
+        set_log_level(log_level)
+
     config = ClientConfig(
         base_url=host, timeout=300.0, api_key=api_key,
     )

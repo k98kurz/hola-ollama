@@ -48,7 +48,7 @@ def forget(key: str, session: SessionProtocol) -> str:
 
 @tool(
     name="read",
-    description="Read file contents as text; paginate via offset/limit.",
+    description="Read file contents as text; paginate via character offset/limit.",
 )
 async def read(
         path: str, session: SessionProtocol,
