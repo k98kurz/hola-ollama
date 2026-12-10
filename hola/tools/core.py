@@ -605,7 +605,7 @@ class ToolRegistry:
             if asyncio.iscoroutinefunction(func):
                 result = await func(**args)
             else:
-                result = func(**args)
+                result = await asyncio.to_thread(func, **args)
         except PermissionDeniedError as e:
             logger.warning(
                 "Permission denied for tool %s: %s",
@@ -678,6 +678,8 @@ async def execute_tool_call(
     """Execute tool call using global registry. Supports monadic
         tool calling where nested ToolCall objects can appear as
         parameter values. Nested calls are executed recursively before
-        the parent call.
+        the parent call. Synchronous tools are dispatched to worker
+        threads via `asyncio.to_thread` so they never block the event
+        loop.
     """
     return await _registry.execute_tool_call(tool_call, session, tool_whitelist)

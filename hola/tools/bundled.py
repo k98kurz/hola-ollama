@@ -8,6 +8,14 @@ from pathlib import Path
 from typing import TextIO
 from hola.errors import PermissionDeniedError, ToolExecutionError
 from hola.tools.core import tool
+from hola.tools.paging import (
+    DEFAULT_PAGE,
+    MAX_LINE_CHARS,
+    MAX_OUTPUT_CHARS,
+    paginate,
+    truncate_text,
+    validate_offset_limit,
+)
 from hola.types import SessionProtocol
 import asyncio
 import io
@@ -52,7 +60,7 @@ def forget(key: str, session: SessionProtocol) -> str:
 )
 async def read(
         path: str, session: SessionProtocol,
-        offset: int = 0, limit: int = 40000,
+        offset: int = 0, limit: int = MAX_OUTPUT_CHARS,
     ) -> str:
     """Read file contents as text with pagination."""
     path_obj = Path(path)
@@ -62,8 +70,7 @@ async def read(
     if not session.get_file_permission(path_obj).read:
         raise PermissionDeniedError(f"Read permission denied: {path_obj}")
 
-    if offset < 0 or limit <= 0:
-        raise ToolExecutionError("offset must be >= 0 and limit must be > 0")
+    validate_offset_limit(offset, limit)
 
     return await asyncio.to_thread(_read, path_obj, offset, limit)
 
@@ -231,12 +238,9 @@ async def grep(
         pattern: str, session: SessionProtocol, path: str = ".",
         data: str | list | dict | None = None,
         r: bool = False, n: bool = False, rn: bool = False,
-        A: int = 0, B: int = 0, offset: int = 0, limit: int = 200,
+        A: int = 0, B: int = 0, offset: int = 0, limit: int = DEFAULT_PAGE,
     ) -> list[str]:
-    if offset < 0 or limit <= 0:
-        raise ToolExecutionError(
-            "offset must be >= 0 and limit must be > 0"
-        )
+    validate_offset_limit(offset, limit)
 
     number = n or rn
     a = max(A, 0)
@@ -258,7 +262,7 @@ async def grep(
         raise ToolExecutionError(f"Path not found: {path_obj}")
 
     gen = _grep_files_gen(pattern, path_obj, r, number, a, b, session)
-    return await asyncio.to_thread(_collect, gen, offset, limit)
+    return await asyncio.to_thread(paginate, gen, offset, limit)
 
 def _grep_data(
         data: str | list | dict, pattern: str, number: bool,
@@ -273,7 +277,7 @@ def _grep_data(
 
     match_fmt, ctx_fmt = _make_formatters(False, "", number)
     pairs = enumerate(search_data.split("\n"))
-    return _collect(
+    return paginate(
         _stream_matches(pairs, pattern, a, b, match_fmt, ctx_fmt),
         offset, limit,
     )
@@ -283,23 +287,20 @@ def _make_formatters(
     ) -> tuple[Callable[[str, int], str], Callable[[str, int], str]]:
     """Return `(match, context)` formatters. Each takes `(line,
         zero_based_index)` and renders one result string, optionally
-        prefixing the relative path and the line number.
+        prefixing the relative path and the line number. Rendered lines
+        are clipped to `MAX_LINE_CHARS` so one enormous line cannot
+        flood the context on its own.
     """
+    def head() -> str:
+        return f"{rel_path}:" if use_prefix else ""
+
     def match_fmt(line: str, idx: int) -> str:
-        if use_prefix:
-            return (
-                f"{rel_path}:{idx + 1}:{line}" if number
-                else f"{rel_path}:{line}"
-            )
-        return f"{idx + 1}:{line}" if number else line
+        numbered = f"{idx + 1}:" if number else ""
+        return truncate_text(f"{head()}{numbered}{line}", MAX_LINE_CHARS)
 
     def ctx_fmt(line: str, idx: int) -> str:
-        if use_prefix:
-            return (
-                f"{rel_path}:{idx + 1}-{line}" if number
-                else f"{rel_path}:{line}"
-            )
-        return f"{idx + 1}-{line}" if number else line
+        numbered = f"{idx + 1}-" if number else ""
+        return truncate_text(f"{head()}{numbered}{line}", MAX_LINE_CHARS)
 
     return match_fmt, ctx_fmt
 
@@ -345,26 +346,6 @@ def _stream_matches(
             yield ctx_fmt(wline, widx)
             taken += 1
         before.append((idx, line))
-
-def _collect(
-        gen: Iterator[str], offset: int, limit: int
-    ) -> list[str]:
-    """Materialize `gen` into a list, skipping the first `offset`
-        entries and stopping once `limit` entries are gathered.
-    """
-    out: list[str] = []
-    skipped = 0
-    try:
-        for entry in gen:
-            if skipped < offset:
-                skipped += 1
-                continue
-            out.append(entry)
-            if len(out) >= limit:
-                return out
-    finally:
-        gen.close()
-    return out
 
 def _iter_files(
         path_obj: Path, recursive: bool, session: SessionProtocol
@@ -463,7 +444,13 @@ def _grep_files_gen(
             yield entry
 
 
-@tool(name="ls", description="List files in directory")
+@tool(
+    name="ls",
+    description=(
+        "List files in a directory. Paginate results with offset and "
+        "limit; a recursive listing of a large tree spans many pages."
+    ),
+)
 async def ls(
         session: SessionProtocol,
         path: str = ".",
@@ -473,7 +460,11 @@ async def ls(
         t: bool = False,
         S: bool = False,
         r: bool = False,
+        offset: int = 0,
+        limit: int = DEFAULT_PAGE,
     ) -> list[str]:
+    validate_offset_limit(offset, limit)
+
     path_obj = Path(path)
     if not path_obj.is_absolute():
         path_obj = Path(session.cwd) / path_obj
@@ -487,59 +478,58 @@ async def ls(
     if not path_obj.is_dir():
         raise ToolExecutionError(f"Not a directory: {path_obj}")
 
-    return await asyncio.to_thread(_ls, path_obj, l, a, R, t, S, r)
+    gen = _ls_gen(path_obj, l, a, R, t, S, r)
+    return await asyncio.to_thread(paginate, gen, offset, limit)
 
-def _ls(
+def _ls_entry_line(entry: Path, l: bool) -> str:
+    """Render one `ls` result line for `entry`, using long format when
+        `l` is set and degrading to `?` fields when `stat` fails.
+    """
+    if not l:
+        return entry.name
+    try:
+        stat_info = entry.stat()
+        perms = stat.filemode(stat_info.st_mode)
+        mtime = time.strftime(
+            "%b %d %H:%M", time.localtime(stat_info.st_mtime)
+        )
+        return f"{perms}  {stat_info.st_size:6d}  {mtime}  {entry.name}"
+    except OSError:
+        return f"??????????  ??????  ?????????  {entry.name}"
+
+def _ls_gen(
         path_obj: Path, l: bool, a: bool, R: bool, t: bool, S: bool, r: bool,
-    ) -> list[str]:
-    """Threadable directory listing helper used by the `ls` tool."""
-    results = []
-
-    def list_directory(dir_path: Path, prefix: str = "") -> None:
+    ) -> Iterator[str]:
+    """Lazily yield `ls` result lines for `path_obj`, descending into
+        subdirectories only when `R` is set. The walk halts as soon as
+        the consumer closes the generator, so a page never costs more
+        than walking what it shows.
+    """
+    def entries_of(dir_path: Path) -> list[Path]:
         entries = sorted(dir_path.iterdir(), key=lambda x: x.name.lower())
-
         if not a:
             entries = [e for e in entries if not e.name.startswith(".")]
-
         if t:
             entries.sort(key=lambda x: x.stat().st_mtime, reverse=not r)
         elif S:
             entries.sort(key=lambda x: x.stat().st_size, reverse=not r)
         elif r:
             entries.reverse()
+        return entries
 
+    def descend(dir_path: Path, prefix: str) -> Iterator[str]:
+        entries = entries_of(dir_path)
         for entry in entries:
-            if l:
-                try:
-                    stat_info = entry.stat()
-                    perms = stat.filemode(stat_info.st_mode)
-                    size = stat_info.st_size
-                    mtime = time.strftime(
-                        "%b %d %H:%M",
-                        time.localtime(stat_info.st_mtime)
-                    )
-                    results.append(f"{perms}  {size:6d}  {mtime}  {entry.name}")
-                except OSError:
-                    results.append(
-                        f"??????????  ??????  ?????????  {entry.name}"
-                    )
-            else:
-                results.append(entry.name)
+            yield _ls_entry_line(entry, l)
+        if not R:
+            return
+        for entry in sorted(entries, key=lambda x: x.name.lower()):
+            if entry.is_dir() and (a or not entry.name.startswith(".")):
+                yield f"{prefix}{entry.name}:"
+                yield from descend(entry, f"{prefix}{entry.name}/")
 
-        if R:
-            for entry in sorted(
-                    entries,
-                    key=lambda x: x.name.lower()
-                ):
-                if entry.is_dir() and (a or not entry.name.startswith(".")):
-                    results.append(f"{prefix}{entry.name}:")
-                    new_prefix = f"{prefix}{entry.name}/"
-                    list_directory(entry, new_prefix)
-
-    results.append(f"{path_obj}:")
-    list_directory(path_obj)
-
-    return results
+    yield f"{path_obj}:"
+    yield from descend(path_obj, "")
 
 
 @tool(name="edit", description="Replace text in file")
@@ -621,7 +611,13 @@ def _append(path_obj: Path, content: str) -> None:
         f.write(content)
 
 
-@tool(name="find", description="Find files matching criteria")
+@tool(
+    name="find",
+    description=(
+        "Find files matching criteria. Paginate results with offset and "
+        "limit; an unbounded search of a large tree spans many pages."
+    ),
+)
 async def find(
         session: SessionProtocol,
         path: str = ".",
@@ -629,7 +625,11 @@ async def find(
         type: str | None = None,
         mindepth: int = 0,
         maxdepth: int | None = None,
+        offset: int = 0,
+        limit: int = DEFAULT_PAGE,
     ) -> list[str]:
+    validate_offset_limit(offset, limit)
+
     path_obj = Path(path)
     if not path_obj.is_absolute():
         path_obj = Path(session.cwd) / path_obj
@@ -643,18 +643,18 @@ async def find(
     if not path_obj.is_dir():
         raise ToolExecutionError(f"Not a directory: {path_obj}")
 
-    return await asyncio.to_thread(
-        _find, path_obj, name, type, mindepth, maxdepth, session
-    )
+    gen = _find_gen(path_obj, name, type, mindepth, maxdepth, session)
+    return await asyncio.to_thread(paginate, gen, offset, limit)
 
-def _find(
+def _find_gen(
         path_obj: Path, name: str | None, type: str | None,
         mindepth: int, maxdepth: int | None, session: SessionProtocol,
-    ) -> list[str]:
-    """Threadable file-finder helper used by the `find` tool."""
-    results = []
-
-    def scan_directory(dir_path: Path, current_depth: int, prefix: str = "") -> None:
+    ) -> Iterator[str]:
+    """Lazily yield relative paths beneath `path_obj` that satisfy the
+        name and type filters at a depth of at least `mindepth`. The
+        walk halts as soon as the consumer closes the generator.
+    """
+    def scan(dir_path: Path, depth: int, prefix: str) -> Iterator[str]:
         for entry in sorted(dir_path.iterdir(), key=lambda x: x.name.lower()):
             if not session.get_file_permission(entry).read:
                 continue
@@ -669,16 +669,15 @@ def _find(
 
             relative_path = prefix + entry.name
 
-            if current_depth >= mindepth:
-                if name is None or entry.match(name):
-                    if type is None or entry_type == type:
-                        results.append(relative_path)
+            if  (   depth >= mindepth
+                    and (name is None or entry.match(name))
+                    and (type is None or entry_type == type)
+                ):
+                yield relative_path
 
-            if entry_type == "d":
-                new_prefix = relative_path + "/"
-                if maxdepth is None or current_depth + 1 <= maxdepth:
-                    scan_directory(entry, current_depth + 1, new_prefix)
+            if  (   entry_type == "d"
+                    and (maxdepth is None or depth + 1 <= maxdepth)
+                ):
+                yield from scan(entry, depth + 1, relative_path + "/")
 
-    scan_directory(path_obj, 1)
-
-    return results
+    yield from scan(path_obj, 1, "")

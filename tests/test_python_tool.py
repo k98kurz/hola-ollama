@@ -3,15 +3,34 @@ Tests for python tool.
 """
 
 from __future__ import annotations
+from multiprocessing import Process, Queue
 from pathlib import Path
 from hola.errors import VerificationException, PermissionDeniedError
 from hola.permissions import Permission
 from hola.tools.core import get_tool
 from hola.session.session import Session
-from hola.tools.python import _verify_blacklist, DEFAULT_ALLOWED_MODULES, python
+from hola.tools.python import (
+    _describe_exitcode, _receive, _stop, _verify_blacklist,
+    DEFAULT_ALLOWED_MODULES, python,
+)
+from hola.tools.paging import MAX_OUTPUT_CHARS
+import os
 import shutil
+import signal
+import sys
 import tempfile
+import threading
+import time
 import unittest
+
+
+def _sigterm_ignoring_child(ready: Queue, sleep_seconds: float) -> None:
+    """Ignore SIGTERM, announce readiness on `ready`, then sleep until
+        killed. Used as a `Process` target to exercise the kill path.
+    """
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    ready.put('ready')
+    time.sleep(sleep_seconds)
 
 
 class TestPythonTool(unittest.TestCase):
@@ -152,6 +171,15 @@ for cls in ().__class__.__bases__[0].__subclasses__():
         result = python("x = 1 + 1\nprint(x)", timeout=5)
         assert "2" in result[0], result
 
+    def test_output_capped(self):
+        huge = "print('x' * " + str(MAX_OUTPUT_CHARS * 2) + ")"
+        result = python(huge, timeout=5)
+        assert len(result[0]) < MAX_OUTPUT_CHARS * 2, len(result[0])
+        assert "characters truncated" in result[0], result[0]
+
+        result = python("print('short')", timeout=5)
+        assert "truncated" not in result[0], result[0]
+
     def test_infinite_loop_times_out(self):
         with self.assertRaises(TimeoutError) as e:
             python("while True:\n    pass", timeout=2)
@@ -163,6 +191,62 @@ for cls in ().__class__.__bases__[0].__subclasses__():
                 "from time import sleep\nfor i in range(1000):\n    sleep(1)",
                 timeout=1
             )
+
+    def test_dead_child_does_not_spin_forever(self):
+        """A child that dies without reporting must not hang the drain.
+            User code cannot do this itself: the AST blacklist and the
+            module allowlist both block `os._exit`, so `_receive` is
+            driven directly against a real subprocess that hard-exits.
+            The child is forked before the watchdog starts, because
+            forking a multi-threaded process can deadlock the child.
+        """
+        outcome: dict[str, object] = {}
+        queue = Queue()
+        process = Process(target=os._exit, args=(1,))
+        process.start()
+        try:
+            def drain():
+                outcome['result'] = _receive(queue, process, 2)
+
+            watcher = threading.Thread(target=drain, daemon=True)
+            watcher.start()
+            watcher.join(5)
+            assert not watcher.is_alive(), "_receive never returned"
+            assert outcome.get('result') is None, outcome
+        finally:
+            if process.is_alive():
+                process.kill()
+            process.join(1)
+            process.close()
+
+    @unittest.skipIf(sys.platform == 'win32', 'POSIX-only check')
+    def test_stop_reaps_killed_child(self):
+        """A child that survives terminate must still be reaped after
+            the kill, so the timeout path leaves no zombie behind.
+        """
+        ready: Queue = Queue()
+        process = Process(target=_sigterm_ignoring_child, args=(ready, 5.0))
+        process.start()
+        try:
+            assert ready.get(timeout=5) == 'ready'
+            _stop(process)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(process.pid, 0)
+        finally:
+            if process.is_alive():
+                process.kill()
+            process.join(1)
+            process.close()
+
+    def test_describe_exitcode(self):
+        assert _describe_exitcode(None) == 'exit status unknown'
+        assert _describe_exitcode(0) == 'exited with code 0'
+        assert _describe_exitcode(1) == 'exited with code 1'
+        assert (
+            _describe_exitcode(-signal.Signals.SIGTERM.value)
+            == 'killed by SIGTERM'
+        )
+        assert _describe_exitcode(-9999) == 'killed by signal 9999'
 
     def test_basic_operations(self):
         test_cases = [

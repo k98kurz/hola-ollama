@@ -10,8 +10,19 @@ from hola.errors import ToolExecutionError
 from hola.session.session import Session
 from hola.session.storage import initialize
 from hola.tools.core import execute_tool_call, list_tools
+from hola.tools.paging import (
+    DEFAULT_PAGE,
+    MAX_LINE_CHARS,
+    PAGE_NOTICE_TEMPLATE,
+    TEXT_NOTICE_TEMPLATE,
+)
 from hola.tools.types import ToolCall, ToolCallFunction
 from hola.permissions import Permission
+
+# Fixtures for the recursive bounding tests need more entries than a page
+# holds, otherwise nothing gets truncated and the test proves nothing.
+LS_RECURSIVE_DIRS = 20
+LS_RECURSIVE_FILES = 12
 
 
 class TestSessionBase(unittest.TestCase):
@@ -366,8 +377,14 @@ class TestGrep(TestSessionBase):
             second = await page(3, 3)
             tail = await page(9, 3)
 
-            assert first == ["match 0", "match 1", "match 2"]
-            assert second == ["match 3", "match 4", "match 5"]
+            assert first == [
+                "match 0", "match 1", "match 2",
+                "[truncated: showing entries 0-2; pass offset=3 to continue]",
+            ]
+            assert second == [
+                "match 3", "match 4", "match 5",
+                "[truncated: showing entries 3-5; pass offset=6 to continue]",
+            ]
             assert tail == ["match 9"]
 
             test_file.unlink()
@@ -388,7 +405,12 @@ class TestGrep(TestSessionBase):
                     arguments={"pattern": "hit", "path": "big.txt"},
                 ),
             )
-            assert len(await execute_tool_call(call_default, self.session)) == 200
+            result = await execute_tool_call(call_default, self.session)
+            assert len(result) == DEFAULT_PAGE + 1
+            assert PAGE_NOTICE_TEMPLATE.format(
+                unit="entries", start=0, end=DEFAULT_PAGE - 1,
+                next_offset=DEFAULT_PAGE,
+            ) in result
 
             call_small = ToolCall(
                 function=ToolCallFunction(
@@ -398,9 +420,29 @@ class TestGrep(TestSessionBase):
                     },
                 ),
             )
-            assert len(await execute_tool_call(call_small, self.session)) == 5
+            assert len(await execute_tool_call(call_small, self.session)) == 6
 
             test_file.unlink()
+
+        asyncio.run(test())
+
+    def test_grep_long_line_truncated(self):
+        async def test():
+            data = ["short", "x" * (MAX_LINE_CHARS * 2), "short"]
+
+            call = ToolCall(
+                function=ToolCallFunction(
+                    name="grep",
+                    arguments={"pattern": "x", "data": data},
+                ),
+            )
+            result = await execute_tool_call(call, self.session)
+
+            assert len(result) == 1
+            assert len(result[0]) == MAX_LINE_CHARS + len(
+                TEXT_NOTICE_TEMPLATE.format(dropped=MAX_LINE_CHARS)
+            )
+            assert result[0].startswith("x" * MAX_LINE_CHARS)
 
         asyncio.run(test())
 
@@ -977,6 +1019,89 @@ class TestLs(TestSessionBase):
 
         asyncio.run(test())
 
+    def test_ls_pagination(self):
+        async def test():
+            self.permit(self.session.dbsession.cwd)
+
+            test_dir = Path(self.session.dbsession.cwd) / "lstestdir"
+            test_dir.mkdir()
+            try:
+                for i in range(10):
+                    (test_dir / f"f{i:02d}.txt").write_text("content")
+
+                async def page(offset, limit):
+                    call = ToolCall(
+                        function=ToolCallFunction(
+                            name="ls",
+                            arguments={
+                                "path": "lstestdir", "offset": offset,
+                                "limit": limit,
+                            },
+                        ),
+                    )
+                    return await execute_tool_call(call, self.session)
+
+                first = await page(0, 3)
+                tail = await page(8, 3)
+
+                assert first == [
+                    f"{test_dir}:", "f00.txt", "f01.txt",
+                    PAGE_NOTICE_TEMPLATE.format(
+                        unit="entries", start=0, end=2, next_offset=3,
+                    ),
+                ]
+                assert tail == ["f07.txt", "f08.txt", "f09.txt"]
+            finally:
+                shutil.rmtree(test_dir)
+
+        asyncio.run(test())
+
+    def test_ls_recursive_bounded(self):
+        async def test():
+            self.permit(self.session.dbsession.cwd)
+
+            test_dir = Path(self.session.dbsession.cwd) / "lstestdir"
+            for i in range(LS_RECURSIVE_DIRS):
+                sub = test_dir / f"dir{i:02d}"
+                sub.mkdir(parents=True)
+                for j in range(LS_RECURSIVE_FILES):
+                    (sub / f"file{j:02d}.txt").write_text("content")
+
+            try:
+                call = ToolCall(
+                    function=ToolCallFunction(
+                        name="ls",
+                        arguments={"path": "lstestdir", "R": True},
+                    ),
+                )
+                result = await execute_tool_call(call, self.session)
+
+                assert len(result) == DEFAULT_PAGE + 1
+                assert PAGE_NOTICE_TEMPLATE.format(
+                    unit="entries", start=0, end=DEFAULT_PAGE - 1,
+                    next_offset=DEFAULT_PAGE,
+                ) in result
+            finally:
+                shutil.rmtree(test_dir)
+
+        asyncio.run(test())
+
+    def test_ls_invalid_offset_limit(self):
+        async def test():
+            self.permit(self.session.dbsession.cwd)
+
+            for bad in ({"limit": 0}, {"offset": -1}):
+                call = ToolCall(
+                    function=ToolCallFunction(
+                        name="ls", arguments={"path": ".", **bad},
+                    ),
+                )
+                with self.assertRaises(ToolExecutionError) as cm:
+                    await execute_tool_call(call, self.session)
+                assert "offset" in str(cm.exception).lower()
+
+        asyncio.run(test())
+
     def test_ls_permissions(self):
         async def test():
             test_dir = Path(self.session.dbsession.cwd) / "testdir"
@@ -1506,6 +1631,88 @@ class TestFind(TestSessionBase):
                 "broken", "file.txt", "link_dir", "link_file",
                 "subdir", "subdir/inner.txt",
             ]
+
+        asyncio.run(test())
+
+    def test_find_pagination(self):
+        async def test():
+            self.permit(self.session.dbsession.cwd)
+
+            test_dir = Path(self.session.dbsession.cwd) / "findtestdir"
+            test_dir.mkdir()
+            try:
+                for i in range(10):
+                    (test_dir / f"file{i:02d}.txt").write_text("content")
+
+                async def page(offset, limit):
+                    call = ToolCall(
+                        function=ToolCallFunction(
+                            name="find",
+                            arguments={
+                                "path": "findtestdir", "offset": offset,
+                                "limit": limit,
+                            },
+                        ),
+                    )
+                    return await execute_tool_call(call, self.session)
+
+                first = await page(0, 3)
+                tail = await page(9, 3)
+
+                assert first == [
+                    "file00.txt", "file01.txt", "file02.txt",
+                    PAGE_NOTICE_TEMPLATE.format(
+                        unit="entries", start=0, end=2, next_offset=3,
+                    ),
+                ]
+                assert tail == ["file09.txt"]
+            finally:
+                shutil.rmtree(test_dir)
+
+        asyncio.run(test())
+
+    def test_find_bounded(self):
+        async def test():
+            self.permit(self.session.dbsession.cwd)
+
+            test_dir = Path(self.session.dbsession.cwd) / "findtestdir"
+            for i in range(LS_RECURSIVE_DIRS):
+                sub = test_dir / f"dir{i:02d}"
+                sub.mkdir(parents=True)
+                for j in range(LS_RECURSIVE_FILES):
+                    (sub / f"file{j:02d}.txt").write_text("content")
+
+            try:
+                call = ToolCall(
+                    function=ToolCallFunction(
+                        name="find", arguments={"path": "findtestdir"},
+                    ),
+                )
+                result = await execute_tool_call(call, self.session)
+
+                assert len(result) == DEFAULT_PAGE + 1
+                assert PAGE_NOTICE_TEMPLATE.format(
+                    unit="entries", start=0, end=DEFAULT_PAGE - 1,
+                    next_offset=DEFAULT_PAGE,
+                ) in result
+            finally:
+                shutil.rmtree(test_dir)
+
+        asyncio.run(test())
+
+    def test_find_invalid_offset_limit(self):
+        async def test():
+            self.permit(self.session.dbsession.cwd)
+
+            for bad in ({"limit": 0}, {"offset": -1}):
+                call = ToolCall(
+                    function=ToolCallFunction(
+                        name="find", arguments={"path": ".", **bad},
+                    ),
+                )
+                with self.assertRaises(ToolExecutionError) as cm:
+                    await execute_tool_call(call, self.session)
+                assert "offset" in str(cm.exception).lower()
 
         asyncio.run(test())
 

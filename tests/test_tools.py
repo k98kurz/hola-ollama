@@ -32,6 +32,8 @@ from hola.tools.core import (
 )
 import asyncio
 import shutil
+import threading
+import time
 import unittest
 import packify
 
@@ -317,6 +319,82 @@ class TestTools(unittest.IsolatedAsyncioTestCase):
 
         result = await execute_tool_call(tool_call)
         assert result == 10, result
+
+    async def test_sync_tool_does_not_block_event_loop(self):
+        """A slow synchronous tool runs on a worker thread and leaves
+            the event loop free to keep processing tasks.
+        """
+        @tool(name="slow_tool", description="Slow tool")
+        def slow(seconds: float) -> str:
+            time.sleep(seconds)
+            return "done"
+
+        tool_call = ToolCall(
+            function=ToolCallFunction(
+                name="slow_tool",
+                arguments={"seconds": 0.3},
+            ),
+        )
+
+        ticks = 0
+
+        async def heartbeat():
+            nonlocal ticks
+            while True:
+                await asyncio.sleep(0.01)
+                ticks += 1
+
+        beat = asyncio.create_task(heartbeat())
+        result = await execute_tool_call(tool_call)
+        beat.cancel()
+        assert result == "done", result
+        assert ticks >= 10, ticks
+
+    async def test_sync_tool_exception_wrapped(self):
+        """An exception raised inside a synchronous tool on its worker
+            thread is still wrapped in a ToolExecutionError.
+        """
+        @tool(name="exploding_tool", description="Exploding tool")
+        def explode() -> None:
+            raise ValueError("boom")
+
+        tool_call = ToolCall(
+            function=ToolCallFunction(
+                name="exploding_tool",
+                arguments={},
+            ),
+        )
+
+        with self.assertRaises(ToolExecutionError) as e:
+            await execute_tool_call(tool_call)
+        assert "boom" in str(e.exception), e.exception
+
+    async def test_sync_tools_run_concurrently(self):
+        """Two synchronous tools dispatched concurrently execute in
+            parallel threads rather than serializing on the loop.
+        """
+        barrier = threading.Barrier(2, timeout=5)
+
+        @tool(name="sync_one", description="First sync tool")
+        def sync_one() -> str:
+            barrier.wait()
+            return "one"
+
+        @tool(name="sync_two", description="Second sync tool")
+        def sync_two() -> str:
+            barrier.wait()
+            return "two"
+
+        def make_call(name: str) -> ToolCall:
+            return ToolCall(
+                function=ToolCallFunction(name=name, arguments={}),
+            )
+
+        results = await asyncio.gather(
+            execute_tool_call(make_call("sync_one")),
+            execute_tool_call(make_call("sync_two")),
+        )
+        assert results == ["one", "two"], results
 
     async def test_tool_whitelist_allows_allowed_tool(self):
         """Test that execute_tool_call allows tools in the whitelist."""

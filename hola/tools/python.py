@@ -5,14 +5,26 @@ Sandboxed Python code execution tool with permission system integration.
 from __future__ import annotations
 from io import StringIO
 from multiprocessing import Process, Queue
+from queue import Empty
+from signal import Signals
+from time import monotonic
 from typing import Any
 from hola.errors import PermissionDeniedError, VerificationException
 from hola.tools.core import tool
+from hola.tools.paging import MAX_OUTPUT_CHARS, truncate_text
 from hola.types import SessionProtocol
 import ast
 import builtins
 import os
 import sys
+
+
+# How often the parent re-checks for a result while the child runs, and
+# how long it keeps looking once the child is gone for its payload to
+# finish travelling the pipe.
+DRAIN_POLL_SECONDS = 0.05
+DRAIN_GRACE_SECONDS = 0.5
+TERMINATE_GRACE_SECONDS = 0.1
 
 
 DEFAULT_ALLOWED_MODULES = [
@@ -81,6 +93,11 @@ FUNCTION_BLACKLIST = [
     'exit',
     'quit',
 ]
+
+OUTPUT_NOTICE_TEMPLATE = (
+    "… [{dropped} characters truncated; print less, or write the output "
+    "to a file and read it back with the `read` tool]"
+)
 
 
 def _verify_blacklist(code: str, allow_open: bool = False) -> None:
@@ -258,13 +275,63 @@ class _RestrictedOpenFunc:
         return self.original_open(file, mode, *args, **kwargs)
 
 
+def _receive(queue: Queue, process: Process, timeout: int) -> dict | None:
+    """Pull the child's result off `queue` while it runs, returning None
+        if nothing arrives in time. The wait and the drain must overlap:
+        a child producing more than the pipe buffer holds blocks in its
+        own queue feeder until the parent reads, so joining before
+        draining deadlocks both sides. Once the child is gone the
+        deadline is latched `DRAIN_GRACE_SECONDS` out, giving an
+        in-flight payload time to arrive without letting a child that
+        died without reporting spin forever.
+    """
+    deadline = monotonic() + timeout
+    grace: float | None = None
+    while True:
+        remaining = (grace if grace is not None else deadline) - monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            return queue.get(timeout=min(remaining, DRAIN_POLL_SECONDS))
+        except Empty:
+            if grace is None and not process.is_alive():
+                grace = monotonic() + DRAIN_GRACE_SECONDS
+
+
+def _stop(process: Process) -> None:
+    """Stop `process`, escalating from terminate to kill, joining
+        after the kill so the child is reaped and no zombie is left
+        behind.
+    """
+    process.terminate()
+    process.join(TERMINATE_GRACE_SECONDS)
+    if process.is_alive():
+        process.kill()
+        process.join(TERMINATE_GRACE_SECONDS)
+
+
+def _describe_exitcode(exitcode: int | None) -> str:
+    """Describe a child process's exit status for error messages."""
+    if exitcode is None:
+        return 'exit status unknown'
+    if exitcode < 0:
+        try:
+            return f'killed by {Signals(-exitcode).name}'
+        except ValueError:
+            return f'killed by signal {-exitcode}'
+    return f'exited with code {exitcode}'
+
+
 def _execute_with_timeout(
         code: str, timeout: int, allowed_modules: list[str], restricted_open=None
     ) -> tuple[str, str]:
     """Execute `code` with timeout using multiprocessing and
         permission-aware file operations via `session`. Raises
         `TimeoutError` if execution exceeds `timeout` and
-        `VerificationException` for errors. Returns stdout and stderr.
+        `VerificationException` for errors. Returns stdout and stderr,
+        each clipped to `MAX_OUTPUT_CHARS` so chatty code cannot flood
+        the context. The child is reaped and closed on every exit
+        path.
     """
     queue = Queue()
     process = Process(
@@ -272,36 +339,53 @@ def _execute_with_timeout(
         args=(code, allowed_modules, queue, restricted_open)
     )
     process.start()
-    process.join(timeout)
 
-    if process.is_alive():
-        process.terminate()
-        process.join(0.1)
+    try:
+        result = _receive(queue, process, timeout)
+
+        if result is None:
+            if process.is_alive():
+                _stop(process)
+                raise TimeoutError(
+                    f"Code execution exceeded {timeout}s timeout"
+                )
+            raise VerificationException(
+                "No output from code execution "
+                f"(child {_describe_exitcode(process.exitcode)})"
+            )
+
+        # The result reaches the parent before the child finishes
+        # tearing down, so allow a moment for it to exit before
+        # finalizing. The payload is already in hand, so stopping a
+        # straggler is safe.
+        process.join(TERMINATE_GRACE_SECONDS)
         if process.is_alive():
-            process.kill()
-        raise TimeoutError(f"Code execution exceeded {timeout}s timeout")
+            _stop(process)
+    finally:
+        if not process.is_alive():
+            process.close()
 
-    process.close()
-
-    if queue.empty():
-        raise VerificationException("No output from code execution")
-
-    result = queue.get()
-    output = []
-
-    if result['success']:
-        output.append(result['stdout'])
-        output.append(result.get('stderr', ''))
-        return tuple(output)
-    else:
+    if not result['success']:
         raise VerificationException(f"Execution error: {result['error']}")
+
+    return (
+        truncate_text(
+            result['stdout'], MAX_OUTPUT_CHARS, OUTPUT_NOTICE_TEMPLATE
+        ),
+        truncate_text(
+            result.get('stderr', ''), MAX_OUTPUT_CHARS,
+            OUTPUT_NOTICE_TEMPLATE
+        ),
+    )
 
 
 @tool(
     name="python",
     description="Execute Python code in a sandboxed environment. "
         "Supports imports from an allowed module list and "
-        "permission-aware file operations when a session is provided."
+        "permission-aware file operations when a session is provided. "
+        "Output is capped; for large results write to a file and use "
+        "`read` to page through it."
 )
 def python(
         code: str, timeout: int = 5, session: SessionProtocol | None = None,

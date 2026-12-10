@@ -21,11 +21,20 @@
   - The filesystem bundled tools (`read`, `write`, `rm`, `mv`, `cp`, `grep`,
     `ls`, `edit`, `append`, `find`) now run their blocking work off the event
     loop as async tools.
+  - Synchronous tools now execute on worker threads via the dispatcher, so
+    they no longer block the event loop and concurrent tool calls can run
+    in parallel.
   - The `read` tool now paginates via character-based `offset`/`limit`
     (default 40000) and skips binary files.
   - The `grep` tool streams files line-by-line (skipping binary files),
     lazily walks recursive searches, paginates results with `offset`/`limit`
     (default 200), and its `data` search supports `B` (before) context lines.
+  - The `ls` and `find` tools now paginate results with `offset`/`limit`
+    (default 200 entries), so large directory trees span pages instead of
+    flooding the context.
+  - The `python` tool clips `stdout` and `stderr` to 40000 characters,
+    appending a truncation notice that points at writing larger results to
+    a file and paging through them with `read`.
   - Added interpolation notes to memory tool descriptions + tuned to reduce errors
     with Groot 19B as test model
 - Fixes:
@@ -39,6 +48,11 @@
     arguments are no longer stringified during type conversion
   - Tool argument validation now rejects boolean values for `integer` and
     `number` parameters, matching the dataclass validation policy
+  - The `python` tool no longer reports spurious timeouts for code that
+    produces more output than the pipe buffer holds: draining the result
+    queue now overlaps execution instead of joining first. Child
+    processes are reaped and closed on every exit path, and a child that
+    dies without reporting is described with its exit status
 
 ## 0.0.1
 
