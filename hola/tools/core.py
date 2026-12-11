@@ -3,9 +3,12 @@ Tool system for function registration and execution.
 """
 
 from __future__ import annotations
+from enum import Enum
 from types import UnionType
 from typing import Any, Callable, get_type_hints
-from hola.errors import PermissionDeniedError, ToolExecutionError
+from hola.errors import (
+    PermissionDeniedError, ToolExecutionError, type_assert
+)
 from hola.tools.types import (
     ToolCall,
     ToolCallFunction,
@@ -258,7 +261,10 @@ def _generate_schema(func: Callable[..., Any]) -> dict[str, Any]:
         param_schema = _type_to_schema(param_type)
 
         if param.default is not inspect.Parameter.empty:
-            param_schema["default"] = param.default
+            default = param.default
+            param_schema["default"] = (
+                default.value if isinstance(default, Enum) else default
+            )
 
         parameters[param_name] = param_schema
 
@@ -292,6 +298,20 @@ def _validate_args(args: dict[str, Any], schema: dict[str, Any]) -> None:
         expected_type = param_schema.get("type")
 
         if value is None and param_schema.get("nullable"):
+            continue
+
+        if isinstance(value, Enum):
+            allowed = param_schema.get("enum")
+            if allowed is None:
+                raise ToolExecutionError(
+                    f"Invalid type for argument `{key}`: expected "
+                    f"{expected_type}, got {type(value).__name__}"
+                )
+            if value.value not in allowed:
+                raise ToolExecutionError(
+                    f"Invalid value for argument `{key}`: "
+                    f"{value.value!r}; expected one of {allowed}"
+                )
             continue
 
         if expected_type is None:
@@ -330,6 +350,31 @@ def _validate_args(args: dict[str, Any], schema: dict[str, Any]) -> None:
             )
 
 
+def _enum_to_schema(enum_class: type[Enum]) -> dict[str, Any]:
+    """Build a JSON schema for an Enum whose member values are all
+        `str` or `int`. The JSON type follows the value type; anything
+        else raises `TypeError` at registration time.
+    """
+    values = [member.value for member in enum_class]
+    type_assert(
+        bool(values), f"enum {enum_class.__name__} has no members"
+    )
+    type_assert(
+        all(
+            isinstance(v, (str, int)) and not isinstance(v, bool)
+            for v in values
+        ),
+        f"enum {enum_class.__name__} all values must be str or int, "
+        f"got {[type(v).__name__ for v in values if type(v) not in (str, int)]}"
+    )
+    type_assert(
+        all(type(v) is type(values[0]) for v in values),
+        'all values must have same type'
+    )
+    schema_type = "string" if isinstance(values[0], str) else "integer"
+    return {"type": schema_type, "enum": values}
+
+
 def _type_to_schema(type_hint: Any) -> dict[str, Any]:
     """Convert Python type hint to JSON Schema."""
     if isinstance(type_hint, UnionType):
@@ -349,6 +394,8 @@ def _type_to_schema(type_hint: Any) -> dict[str, Any]:
     origin = getattr(type_hint, "__origin__", None)
 
     if origin is None:
+        if isinstance(type_hint, type) and issubclass(type_hint, Enum):
+            return _enum_to_schema(type_hint)
         if type_hint is str:
             return {"type": "string"}
         if type_hint is int:
@@ -528,6 +575,65 @@ def _python_type_from_schema(schema_type: str) -> type:
     return type_map.get(schema_type, object)
 
 
+def _enum_from_hint(hint: Any) -> type[Enum] | None:
+    """Return the Enum class stated by `hint`, either directly or as
+        the single Enum member of a `X | None` union. Returns `None`
+        when `hint` holds no Enum.
+    """
+    if isinstance(hint, UnionType):
+        enums = [
+            t for t in getattr(hint, "__args__", ())
+            if isinstance(t, type) and issubclass(t, Enum)
+        ]
+        return enums[0] if len(enums) == 1 else None
+    if isinstance(hint, type) and issubclass(hint, Enum):
+        return hint
+    return None
+
+
+def _coerce_enum_args(
+        args: dict[str, Any], tool_def: ToolDefinition,
+        func: Callable[..., Any]
+    ) -> dict[str, Any]:
+    """Convert `str` or `int` arguments destined for Enum-typed
+        parameters into Enum members, including parameters annotated
+        as a nullable union. Enum members of the wrong class and
+        invalid values raise `ToolExecutionError`.
+    """
+    properties = tool_def.parameters.get("properties", {})
+    enum_keys = [
+        key for key, value in args.items()
+        if isinstance(value, (str, int, Enum))
+        and "enum" in properties.get(key, {})
+    ]
+    if not enum_keys:
+        return args
+
+    converted = dict(args)
+    hints = get_type_hints(func)
+    for key in enum_keys:
+        hint = _enum_from_hint(hints.get(key))
+        if hint is None:
+            continue
+        value = converted[key]
+        if isinstance(value, Enum):
+            if type(value) is not hint:
+                raise ToolExecutionError(
+                    f"Invalid type for argument `{key}`: expected "
+                    f"{hint.__name__}, got {type(value).__name__}"
+                )
+            continue
+        try:
+            converted[key] = hint(converted[key])
+        except ValueError as e:
+            valid = [member.value for member in hint]
+            raise ToolExecutionError(
+                f"Invalid value for argument `{key}`: "
+                f"{args[key]!r}; expected one of {valid}"
+            ) from e
+    return converted
+
+
 class ToolRegistry:
     def __init__(self) -> None:
         self._tools: dict[str, ToolDefinition] = {}
@@ -579,6 +685,8 @@ class ToolRegistry:
                 args = await _convert_arguments_for_tool(
                     args, tool_def, self, session
                 )
+
+            args = _coerce_enum_args(args, tool_def, func)
 
             try:
                 _validate_args(args, tool_def.parameters)

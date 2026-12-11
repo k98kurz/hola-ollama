@@ -62,6 +62,12 @@ source venv/bin/activate  # REQUIRED before ALL Python commands
 - Tries ALWAYS equals retries + 1.
 - Do NOT make unauthorized edits to tickets. Update ONLY the ticket status.
 
+## Tool Construction Rules
+
+- Use type_assert and value_assert within tool bodies
+- Do NOT raise ToolExecutionError within a tool body for type or value checking
+- ToolExecutionError is for the tool execution *system* to raise, NOT tools
+
 ## Agent Memory
 
 `docs/memory.md` contains important architectural decisions, patterns, and gotchas

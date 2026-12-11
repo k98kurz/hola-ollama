@@ -3,6 +3,7 @@ Tests for tool system functionality and XML compatibility layer.
 """
 
 from __future__ import annotations
+from enum import Enum
 from pathlib import Path
 from hola.session.session import Session
 from hola.tools import (
@@ -26,8 +27,10 @@ from hola.tools.compat import (
 )
 from hola.tools.core import (
     _convert_arguments_for_tool,
+    _generate_schema,
     _interpolate_arguments,
     _interpolate_template,
+    _type_to_schema,
     _validate_args,
 )
 import asyncio
@@ -36,6 +39,28 @@ import threading
 import time
 import unittest
 import packify
+
+
+class Mode(Enum):
+    FAST = "fast"
+    SLOW = "slow"
+
+
+class Level(Enum):
+    LOW = 1
+    HIGH = 2
+
+
+class BrokenBool(Enum):
+    YES = True
+
+
+class BrokenFloat(Enum):
+    SOME = 1.5
+
+
+class BrokenEmpty(Enum):
+    pass
 
 
 class TestTools(unittest.IsolatedAsyncioTestCase):
@@ -1898,6 +1923,184 @@ class TestSessionParameterInjection(unittest.IsolatedAsyncioTestCase):
 
             required = tool.parameters.get("required", [])
             assert "session" not in required, required
+
+
+class TestEnumToolParameters(unittest.IsolatedAsyncioTestCase):
+    """Enum-typed parameters are described in the schema by their
+        value type, and JSON scalars are coerced back to members.
+    """
+
+    async def test_str_enum_schema(self):
+        @tool(name="enum_str_tool", description="Enum tool")
+        def enum_str_tool(mode: Mode = Mode.FAST) -> str:
+            return mode.value
+
+        prop = get_tool("enum_str_tool").parameters["properties"]["mode"]
+        assert prop == {
+            "type": "string",
+            "enum": ["fast", "slow"],
+            "default": "fast",
+        }
+
+    async def test_int_enum_schema(self):
+        @tool(name="enum_int_tool", description="Enum tool")
+        def enum_int_tool(level: Level = Level.LOW) -> int:
+            return level.value
+
+        prop = get_tool("enum_int_tool").parameters["properties"]["level"]
+        assert prop["type"] == "integer"
+        assert prop["enum"] == [1, 2]
+        assert prop["default"] == 1
+
+    async def test_nullable_enum_schema(self):
+        @tool(name="enum_nullable_tool", description="Enum tool")
+        def enum_nullable_tool(mode: Mode | None = None) -> str:
+            return "none" if mode is None else mode.value
+
+        prop = get_tool("enum_nullable_tool").parameters["properties"]["mode"]
+        assert prop["type"] == "string"
+        assert prop["enum"] == ["fast", "slow"]
+        assert prop["nullable"] is True
+        assert prop["default"] is None
+
+    async def test_string_value_coerced_to_member(self):
+        seen = []
+
+        @tool(name="enum_coerce_str", description="Enum tool")
+        def enum_coerce_str(mode: Mode = Mode.FAST) -> str:
+            seen.append(mode)
+            return mode.value
+
+        call = ToolCall(
+            function=ToolCallFunction(
+                name="enum_coerce_str", arguments={"mode": "slow"},
+            ),
+        )
+        assert await execute_tool_call(call) == "slow"
+        assert seen == [Mode.SLOW]
+
+    async def test_int_value_coerced_to_member(self):
+        seen = []
+
+        @tool(name="enum_coerce_int", description="Enum tool")
+        def enum_coerce_int(level: Level = Level.LOW) -> int:
+            seen.append(level)
+            return level.value
+
+        call = ToolCall(
+            function=ToolCallFunction(
+                name="enum_coerce_int", arguments={"level": 2},
+            ),
+        )
+        assert await execute_tool_call(call) == 2
+        assert seen == [Level.HIGH]
+
+    async def test_nullable_enum_coercion(self):
+        seen = []
+
+        @tool(
+            name="enum_nullable_coerce", description="Enum tool"
+        )
+        def enum_nullable_coerce(mode: Mode | None = None) -> str:
+            seen.append(mode)
+            return "none" if mode is None else mode.value
+
+        async def run(mode):
+            call = ToolCall(
+                function=ToolCallFunction(
+                    name="enum_nullable_coerce",
+                    arguments={"mode": mode},
+                ),
+            )
+            return await execute_tool_call(call)
+
+        assert await run("slow") == "slow"
+        assert await run(None) == "none"
+        assert seen == [Mode.SLOW, None]
+
+    async def test_member_argument_passes_through(self):
+        seen = []
+
+        @tool(name="enum_member_tool", description="Enum tool")
+        def enum_member_tool(mode: Mode = Mode.FAST) -> str:
+            seen.append(mode)
+            return mode.value
+
+        call = ToolCall(
+            function=ToolCallFunction(
+                name="enum_member_tool", arguments={"mode": Mode.SLOW},
+            ),
+        )
+        assert await execute_tool_call(call) == "slow"
+        assert seen == [Mode.SLOW]
+
+    async def test_invalid_value_rejected(self):
+        @tool(name="enum_invalid_tool", description="Enum tool")
+        def enum_invalid_tool(mode: Mode = Mode.FAST) -> str:
+            return mode.value
+
+        call = ToolCall(
+            function=ToolCallFunction(
+                name="enum_invalid_tool", arguments={"mode": "turbo"},
+            ),
+        )
+        with self.assertRaises(ToolExecutionError) as e:
+            await execute_tool_call(call)
+        message = str(e.exception)
+        assert "mode" in message
+        assert "fast" in message
+        assert "slow" in message
+
+    async def test_wrong_enum_member_rejected(self):
+        @tool(name="enum_wrong_class", description="Enum tool")
+        def enum_wrong_class(mode: Mode = Mode.FAST) -> str:
+            return mode.value
+
+        call = ToolCall(
+            function=ToolCallFunction(
+                name="enum_wrong_class", arguments={"mode": Level.HIGH},
+            ),
+        )
+        with self.assertRaises(ToolExecutionError) as e:
+            await execute_tool_call(call)
+        message = str(e.exception)
+        assert "Invalid type for argument `mode`" in message
+        assert "Level" in message
+
+    async def test_member_on_plain_param_rejected(self):
+        @tool(name="enum_on_plain_param", description="Enum tool")
+        def enum_on_plain_param(name: str = "x") -> str:
+            return name
+
+        call = ToolCall(
+            function=ToolCallFunction(
+                name="enum_on_plain_param", arguments={"name": Mode.SLOW},
+            ),
+        )
+        with self.assertRaises(ToolExecutionError) as e:
+            await execute_tool_call(call)
+        assert "Invalid type for argument `name`" in str(e.exception)
+
+    def test_unsupported_value_types_rejected(self):
+        def bool_tool(flag: BrokenBool = BrokenBool.YES) -> bool:
+            return flag is BrokenBool.YES
+
+        with self.assertRaises(TypeError) as e:
+            _generate_schema(bool_tool)
+        assert "str or int" in str(e.exception)
+
+        def float_tool(amount: BrokenFloat = BrokenFloat.SOME) -> float:
+            return amount.value
+
+        with self.assertRaises(TypeError):
+            _generate_schema(float_tool)
+
+        def empty_tool(mode: BrokenEmpty) -> str:
+            return "unreachable"
+
+        with self.assertRaises(TypeError) as e:
+            _generate_schema(empty_tool)
+        assert "no members" in str(e.exception)
 
 
 if __name__ == "__main__":
