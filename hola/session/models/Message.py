@@ -1,5 +1,6 @@
 from enum import Enum
 from sqloquent import SqlModel, Default, RelatedModel
+from hola.errors import value_assert
 from hola.types import Role
 from hola.tools.types import ToolCall, ToolCallFunction, ToolDefinition
 import packify
@@ -64,5 +65,18 @@ class Message(SqlModel):
         self.data['details'] = packify.pack(val)
 
     def extra_context_chars(self) -> int:
-        """Fulfill the TokenEstimatable contract."""
-        return len(self.data.get('details', None) or b'')
+        """Fulfill the TokenEstimatable contract. Mirrors the
+            in-memory `Message`: thinking counts as raw characters
+            and tool calls as packed bytes; other stored details,
+            e.g. tool results, do not reach prompts and are ignored.
+        """
+        details = self.details
+        value_assert(
+            type(details) is dict or details is None,
+            'message details must be a dict or None'
+        )
+        details = details or {}
+        thinking = len(self.thinking) if self.thinking else 0
+        tool_calls = details.get('tool_calls', None)
+        tc = len(packify.pack(tool_calls)) if tool_calls else 0
+        return thinking + tc

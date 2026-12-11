@@ -85,15 +85,16 @@ MODEL = 'granite4.1:3b'
 
 class TestEstimateTokens(unittest.TestCase):
     """Tests for estimate_tokens."""
-    def test_empty_content_has_minimal_estimate(self):
+    def test_empty_content_has_zero_estimate(self):
         m = Message(role=Role.USER, content='')
-        assert estimate_tokens(m) == 1  # 1 byte for packed None
+        # no thinking or tool calls, so nothing beyond content
+        assert estimate_tokens(m) == 0
 
     def test_content_scales_estimate_linearly(self):
         m = Message(role=Role.USER, content='a' * 10)
-        assert estimate_tokens(m) == 3  # ceil((10 + 1) / 4)
+        assert estimate_tokens(m) == 3  # ceil(10 / 4)
         m2 = Message(role=Role.USER, content='a' * 20)
-        assert estimate_tokens(m2) == 6  # ceil((20 + 1) / 4)
+        assert estimate_tokens(m2) == 5  # ceil(20 / 4)
 
     def test_tool_calls_add_packed_size(self):
         tc = ToolCall(
@@ -102,10 +103,13 @@ class TestEstimateTokens(unittest.TestCase):
         )
         m = Message(role=Role.ASSISTANT, content='hi', tool_calls=[tc])
         result = estimate_tokens(m)
-        content_chars = len('hi')
-        packed_len = len(packify.pack([tc]))
-        expected = ceil((content_chars + packed_len) / 4)
+        expected = ceil((len('hi') + len(packify.pack([tc]))) / 4)
         assert result == expected, (result, expected)
+
+    def test_thinking_counts_toward_estimate(self):
+        m = Message(role=Role.ASSISTANT, content='hi', thinking='abc')
+        # thinking counts its raw characters: ceil((2 + 3) / 4)
+        assert estimate_tokens(m) == 2
 
 
 class TestEstimateTokensDBMessage(unittest.TestCase):
@@ -116,20 +120,22 @@ class TestEstimateTokensDBMessage(unittest.TestCase):
     def tearDown(self):
         _clean_hola()
 
-    def test_dbmessage_uses_details_bytes(self):
+    def test_dbmessage_counts_packed_tool_calls(self):
+        tc = ToolCall(
+            call_id='1',
+            function=ToolCallFunction(name='test', arguments={}),
+        )
         m = DBMessage({
             'session_id': 'test',
             'sequence': 1,
             'content': 'hi',
         })
-        m.details = {'tool_calls': None}
+        m.details = {'tool_calls': [tc]}
         result = estimate_tokens(m)
-        content_chars = len('hi')
-        packed_len = len(m.data.get('details', b''))
-        expected = ceil((content_chars + packed_len) / 4)
+        expected = ceil((len('hi') + len(packify.pack([tc]))) / 4)
         assert result == expected, (result, expected)
 
-    def test_dbmessage_without_details_falls_back_to_empty_bytes(self):
+    def test_dbmessage_without_details_has_no_extra_chars(self):
         m = DBMessage({
             'session_id': 'test',
             'sequence': 1,
@@ -138,6 +144,48 @@ class TestEstimateTokensDBMessage(unittest.TestCase):
         result = estimate_tokens(m)
         expected = ceil(len('hello') / 4)
         assert result == expected, (result, expected)
+
+    def test_dbmessage_details_result_not_counted(self):
+        m = DBMessage({
+            'session_id': 'test',
+            'sequence': 1,
+            'content': 'hi',
+        })
+        # tool results never re-enter prompts, so they don't count
+        m.details = {'result': 'x' * 100}
+        assert estimate_tokens(m) == ceil(len('hi') / 4)
+
+    def test_dbmessage_counts_thinking_chars(self):
+        m = DBMessage({
+            'session_id': 'test',
+            'sequence': 1,
+            'content': 'hi',
+            'thinking': 'abc',
+        })
+        result = estimate_tokens(m)
+        # thinking is stored raw, so it contributes its character count
+        expected = ceil((len('hi') + len('abc')) / 4)
+        assert result == expected, (result, expected)
+
+    def test_matches_in_memory_estimate(self):
+        tc = ToolCall(
+            call_id='1',
+            function=ToolCallFunction(name='test', arguments={}),
+        )
+        m = Message(
+            role=Role.ASSISTANT, content='hi', thinking='abc',
+            tool_calls=[tc],
+        )
+        db = DBMessage({
+            'session_id': 'test',
+            'sequence': 1,
+            'role': Role.ASSISTANT.value,
+            'content': 'hi',
+            'thinking': 'abc',
+        })
+        db.details = {'tool_calls': [tc]}
+        db_tokens, m_tokens = estimate_tokens(db), estimate_tokens(m)
+        assert db_tokens == m_tokens, (db_tokens, m_tokens)
 
 
 class TestCalculateContextSize(unittest.TestCase):
@@ -166,7 +214,7 @@ class TestCalculateContextSize(unittest.TestCase):
         m2 = Message(role=Role.USER, content='hello world', estimated_tokens=8)
         m3 = Message(role=Role.USER, content='test')
         total = calculate_context_size([m1, m2, m3])
-        assert total == 15, total
+        assert total == 14, total
 
 
 class SessionTestCase(unittest.TestCase):

@@ -94,15 +94,17 @@ class Message:
     stats: ResponseStats | None = None
 
     def extra_context_chars(self) -> int:
-        return len(packify.pack(self.tool_calls))
+        thinking = len(self.thinking) if self.thinking else 0
+        tc = len(packify.pack(self.tool_calls)) if self.tool_calls else 0
+        return thinking + tc
 
 
 @runtime_checkable
 class TokenEstimatable(Protocol):
     """Protocol for messages that consume context window space
-        beyond their `content` string, e.g. serialized tool calls
-        or stored details. Used by `hola.context.estimate_tokens`;
-        implemented by `Message` and `hola.session.models.Message`.
+        beyond their `content` string, e.g. thinking blocks or tool
+        calls. Used by `hola.context.estimate_tokens`; implemented
+        by `Message` and `hola.session.models.Message`.
     """
     @property
     def content(self) -> str:
@@ -110,8 +112,8 @@ class TokenEstimatable(Protocol):
         ...
 
     def extra_context_chars(self) -> int:
-        """Returns the number of characters of context consumed
-            beyond `content`; token conversion is handled by
+        """Returns the number of characters of context consumed beyond
+            `content`; token conversion is handled by
             `hola.context.estimate_tokens`.
         """
         ...

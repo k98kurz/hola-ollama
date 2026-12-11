@@ -37,6 +37,8 @@
     a file and paging through them with `read`.
   - Added interpolation notes to memory tool descriptions + tuned to reduce errors
     with Groot 19B as test model
+  - Token estimation now counts thinking blocks as raw characters and tool
+    calls as packed bytes, ignoring absent fields and stored tool results
 - Fixes:
   - The `find` tool now classifies symlinks as type `l` instead of as their
     target's type, and no longer recurses through symlinked directories
