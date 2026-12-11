@@ -1,6 +1,5 @@
 """
 Stats collection and normalization for LLM client responses.
-
 Resolves each ResponseStats field from a list of known aliases,
 converting llama.cpp timings (ms) to nanoseconds, and computing
 tps from llama.cpp per_second values with a fallback to

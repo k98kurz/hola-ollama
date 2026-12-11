@@ -1,5 +1,6 @@
 """
-Tests for scripts/linechecker.py docstring-aware line length checking.
+Tests for scripts/linechecker.py line length and docstring format
+checking.
 """
 
 import contextlib
@@ -135,6 +136,58 @@ class TestLineChecker(unittest.TestCase):
             hard, soft, ws = linechecker.check_source(src)
         assert hard == 0, hard
         assert ws == 0, ws
+
+
+class TestDocstringFormatChecks(unittest.TestCase):
+    """Bundle docstring format checking behavior tests."""
+    def test_glued_closing_quotes_flagged(self):
+        src = (
+            'def foo():\n'
+            '    """Opener line.\n'
+            '    Content and closer share a line."""\n'
+        )
+        issues = linechecker.check_docstring_format(src)
+        assert len(issues) == 1, issues
+        line_num, message = issues[0]
+        assert line_num == 3, issues
+        assert 'not on own line' in message, message
+
+    def test_glued_closing_quotes_module_docstring_flagged(self):
+        src = '"""Module doc opener.\nCloser glued right here."""\n'
+        issues = linechecker.check_docstring_format(src)
+        assert len(issues) == 1, issues
+        assert issues[0][0] == 2, issues
+        assert 'not on own line' in issues[0][1], issues
+
+    def test_closing_quotes_wrong_indent_flagged(self):
+        src = (
+            'def foo():\n'
+            '    """Opener line.\n'
+            '        Continuation line.\n'
+            '        """\n'
+            '    pass\n'
+        )
+        issues = linechecker.check_docstring_format(src)
+        assert len(issues) == 1, issues
+        assert issues[0][0] == 4, issues
+        assert 'improperly indented' in issues[0][1], issues
+
+    def test_clean_docstrings_have_no_issues(self):
+        src = (
+            '"""Module docstring.\n'
+            'Content line at column zero.\n'
+            '"""\n'
+            '\n'
+            'def foo():\n'
+            '    """Function docstring.\n'
+            '        Continuation line.\n'
+            '    """\n'
+            '    pass\n'
+            'def bar():\n'
+            '    """One-line docstring."""\n'
+            '    pass\n'
+        )
+        assert linechecker.check_docstring_format(src) == []
 
 
 class TestRecursiveLineChecker(unittest.TestCase):

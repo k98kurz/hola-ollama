@@ -72,8 +72,9 @@ def get_docstring_limits(source: str) -> dict[int, int]:
 def check_docstring_format(source: str) -> list[tuple[int, str]]:
     """Check docstrings for style violations.
         Returns a list of (line_number, message) tuples for empty lines,
-        improperly indented continuation lines, and "Arg: "/"Returns: "
-        lists within docstrings.
+        improperly indented continuation lines, misplaced or improperly
+        indented closing quotes, and "Arg: "/"Returns: " lists within
+        docstrings.
     """
     issues: list[tuple[int, str]] = []
     lines = source.splitlines()
@@ -130,6 +131,23 @@ def check_docstring_format(source: str) -> list[tuple[int, str]]:
                         (line_num,
                          "docstring contains 'Arg: '/'Returns: ' list")
                     )
+            if tok.string[-3:] in ('"""', "'''"):
+                end_line = lines[tok.end[0] - 1]
+                prefix = end_line[: tok.end[1] - 3]
+                if prefix.strip() != "":
+                    issues.append(
+                        (tok.end[0], "closing quotes not on own line")
+                    )
+                else:
+                    end_indent = len(end_line) - len(
+                        end_line.lstrip(" \t")
+                    )
+                    if end_indent != base_indent:
+                        issues.append(
+                            (tok.end[0],
+                             "closing quotes improperly indented "
+                             f"(expected {base_indent} spaces)")
+                        )
     return issues
 
 

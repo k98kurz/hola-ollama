@@ -42,6 +42,9 @@ docs = [
 numpy = [
   "numpy == 2.4.4"
 ]
+web-md = [
+  "html2text == 2025.4.15"
+]
 websearch = [
   "ddgs == 9.16.1"
 ]

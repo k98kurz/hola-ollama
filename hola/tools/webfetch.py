@@ -8,11 +8,20 @@ from email.message import Message
 from html.parser import HTMLParser
 from secrets import token_hex
 from hola.cache import LRUCache
-from hola.errors import ToolExecutionError, validated_dataclass
+from hola.errors import (
+    ToolExecutionError, validated_dataclass, value_assert
+)
 from hola.tools.core import tool
 import html
 import httpx
 import urllib.parse
+
+
+try:
+    import html2text
+    HAS_HTML2TEXT = True
+except ImportError:
+    HAS_HTML2TEXT = False
 
 
 DEFAULT_USER_AGENT = (
@@ -60,11 +69,22 @@ VOID_TAGS = {
 DROP_TAGS = {"script", "style", "noscript", "template"}
 
 
+def convert_to_markdown(html_text: str) -> str:
+    """Convert raw HTML to Markdown using `html2text`; caller gates
+        on `HAS_HTML2TEXT`.
+    """
+    value_assert(HAS_HTML2TEXT, "missing html2text dependency")
+    converter = html2text.HTML2Text()
+    converter.ignore_links = False
+    converter.ignore_images = False
+    return converter.handle(html_text)
+
+
 @validated_dataclass
 class _Cursor:
     """
-    A read position in a cached document. `limit` is in kilobytes but
-    `offset` is an absolute character index.
+        A read position in a cached document. `limit` is in kilobytes
+        but `offset` is an absolute character index.
     """
 
     limit: int
@@ -188,8 +208,9 @@ def parse_content_type(header: str) -> tuple[str, str | None]:
 
 async def read_capped(resp: httpx.Response, max_bytes: int) -> bytes:
     """
-    Stream `resp`'s body in chunks, raising `ToolExecutionError` if it
-    exceeds `max_bytes`. The true size is unknown once the cap trips.
+        Stream `resp`'s body in chunks, raising `ToolExecutionError`
+        if it exceeds `max_bytes`. The true size is unknown once the
+        cap trips.
     """
     chunks: list[bytes] = []
     total = 0
@@ -205,9 +226,10 @@ async def read_capped(resp: httpx.Response, max_bytes: int) -> bytes:
 
 def decode_body(raw: bytes, charset: str | None) -> str:
     """
-    Decode `raw` using `charset`, then utf-8. A charset that fails is
-    retried with `errors="replace"` before falling through, so decoding
-    never raises and never re-reads bytes as another encoding.
+        Decode `raw` using `charset`, then utf-8. A charset that
+        fails is retried with `errors="replace"` before falling
+        through, so decoding never raises and never re-reads bytes as
+        another encoding.
     """
     for candidate, errors in (
             (charset, "strict"), (charset, "replace"),
@@ -226,10 +248,10 @@ async def fetch_document(
         url: str, timeout: int = DEFAULT_TIMEOUT, verbose: bool = False,
         max_bytes: int = MAX_FETCH_BYTES
     ) -> str:
-    """
-    Download `url` and return cleaned HTML for HTML responses, or
-    decoded text for anything else. Redirects are followed only among
-    the allowed schemes.
+    """Download `url` and return Markdown (when `html2text` is
+        installed and not verbose) or cleaned HTML for HTML responses,
+        or decoded text for anything else. Redirects are followed only
+        among the allowed schemes.
     """
     try:
         async with httpx.AsyncClient(
@@ -264,6 +286,9 @@ async def fetch_document(
     if content_type not in HTML_CONTENT_TYPES:
         return text
 
+    if HAS_HTML2TEXT and not verbose:
+        return convert_to_markdown(text)
+
     parser = _CleanHTMLParser(verbose, base_url=final_url)
     try:
         parser.feed(text)
@@ -276,9 +301,9 @@ async def fetch_document(
 
 def slice_page(text: str, limit: int, start: int) -> tuple[str, int, int]:
     """
-    Return `(page, start, end)` for the window of `limit` kilobytes
-    beginning at the character position `start`. A `limit` of
-    `UNLIMITED` runs to the end of the document.
+        Return `(page, start, end)` for the window of `limit` kilobytes
+        beginning at the character position `start`. A `limit` of
+        `UNLIMITED` runs to the end of the document.
     """
     if limit == UNLIMITED:
         end = len(text)
@@ -315,7 +340,8 @@ def prune_cursors(entry: _DocEntry) -> None:
     description="Fetch a URL and return the cleaned body HTML (head, "
     "scripts, styles, and comments removed unless verbose). Attributes "
     "are stripped to id, href (links), and src (media tags), with "
-    "link URLs resolved to absolute form. "
+    "link URLs resolved to absolute form. When the html2text package "
+    "is installed, HTML is returned as Markdown unless verbose. "
     "Non-HTML bodies are returned as decoded text. Long documents are "
     "paged: 'limit' is the page size in kilobytes, defaulting to 60, "
     "and a 'limit' of -1 returns everything at once; 'offset' is the "
