@@ -136,6 +136,13 @@ class SessionProtocol(Protocol):
         """Access the session config."""
         ...
 
+    def add_message(
+            self, model: str, phase: str, message: Message,
+            is_compaction: bool = False,
+        ) -> None:
+        """Add a message to conversation history for a phase."""
+        ...
+
     def insert_compaction(
             self, model: str, phase: str, content: str,
             message_sequences: list[int],

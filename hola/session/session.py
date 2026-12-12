@@ -130,8 +130,10 @@ class Session:
     def add_message(
             self, model: str, phase: str, message: OMessage,
             is_compaction: bool = False,
-        ) -> None:
-        """Add a message to conversation history."""
+        ) -> DBMessage:
+        """Add a message to conversation history. Returns the saved
+            database message.
+        """
         self.sequence += 2
         m = DBMessage({
             'session_id': self.session_id,
@@ -139,6 +141,8 @@ class Session:
             'role': message.role.value,
             'model': model,
             'phase': phase,
+            'tool_name': message.tool_name,
+            'call_id': message.call_id,
             'content': message.content,
             'thinking': message.thinking,
             'is_compaction': is_compaction,
@@ -146,6 +150,7 @@ class Session:
         m.details = {'tool_calls': message.tool_calls}
         m.estimated_tokens = estimate_tokens(m)
         m.save()
+        return m
 
     def ripple_renumber(self, start_sequence: int, increment: int = 2) -> None:
         """Pulls all messages with a sequence greater than or equal to

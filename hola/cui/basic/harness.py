@@ -25,6 +25,9 @@ import json
 import traceback
 
 
+AGENT_PHASE = "AGENT"
+
+
 def _param_schema_type(v: dict) -> str:
     if 'type' in v:
         return v['type']
@@ -44,10 +47,14 @@ class ChatHarness:
             self, client: BaseClient, model: str, console: Console,
             system: str = "", show_thinking: bool = False,
             tools: list[ToolDefinition] | None = None, max_tool_calls: int = 999,
-            session: SessionProtocol | None = None, use_xml: bool = False
+            session: SessionProtocol | None = None, use_xml: bool = False,
+            phase: str = AGENT_PHASE,
         ) -> None:
         """Initialize the harness. An optional `system` message is
-            placed at the start of the conversation.
+            placed at the start of the conversation. When `session`
+            is provided, history is loaded from the database under
+            `phase` at startup and every message is persisted as it
+            is produced.
         """
         self.client = client
         self.model = model
@@ -56,7 +63,6 @@ class ChatHarness:
         self.queue: asyncio.Queue[Message] = asyncio.Queue()
         self._worker_task: asyncio.Task | None = None
         self.system = system
-        self.reset_history()
         self.show_thinking = show_thinking
         tools = tools or []
         type_assert(isinstance(tools, list), "tools must be list[ToolDefinition]")
@@ -69,6 +75,9 @@ class ChatHarness:
         value_assert(max_tool_calls > 0, "max_tool_calls must be positive")
         self.max_tool_calls = max_tool_calls
         self.session = session
+        self.phase = phase
+        if self.session is not None:
+            self.history.extend(self.session.get_history(self.phase))
         self.use_xml = use_xml
         self.verbose = False
         self.response_fsm = ResponseFSM()
@@ -182,9 +191,16 @@ class ChatHarness:
                     user_messages.append(i)
             if len(user_messages) < 2:
                 self.history.clear()
+                if self.session is not None:
+                    self.session.clear_history(phase=self.phase)
                 await self.console.write_line("roll back cleared history")
                 return
             rollback_to = user_messages[-1]
+            if self.session is not None:
+                self.session.clear_history(
+                    phase=self.phase,
+                    after_sequence=self.history[rollback_to].sequence - 1,
+                )
             self.history = [
                 m for i, m in enumerate(self.history)
                 if i < rollback_to
@@ -201,7 +217,7 @@ class ChatHarness:
             if text:
                 parts = text.split()
                 name = parts[0]
-                args_str = " ".join(parts[1:])
+                args_str = text[len(name)+1:]
                 try:
                     arguments = json.loads(args_str) if args_str else {}
                 except json.JSONDecodeError:
@@ -235,7 +251,9 @@ class ChatHarness:
         @self.slash("clear", "start new session")
         @self.slash("new", "start new session")
         async def clear(_: str):
-            self.reset_history()
+            self.history.clear()
+            if self.session is not None:
+                self.session.clear_history(phase=self.phase)
             await self.console.write_line("Session history cleared")
 
         @self.slash("block", "enter block input mode")
@@ -353,9 +371,6 @@ class ChatHarness:
         await self.console.write_line("")
         return res
 
-    def reset_history(self):
-        self.history.clear()
-
     def _register_response_hooks(self) -> None:
         """Register transition hooks on the response FSM for tag and
             prefix side effects.
@@ -412,8 +427,11 @@ class ChatHarness:
 
     async def run(self) -> None:
         """Read input until `/quit` or EOF. The worker is cancelled
-            immediately when input ends.
+            immediately when input ends. Restored database history
+            is reprinted before the input loop starts.
         """
+        if self.history:
+            await self.reprint()
         self._worker_task = asyncio.create_task(self._worker())
 
         try:
@@ -465,84 +483,117 @@ class ChatHarness:
         """
         while True:
             message = await self.queue.get()
-            self._steer = False
-            self.history.append(message)
-            stream_response = self.stream_response
+            try:
+                await self._process_message(message)
+            finally:
+                self.queue.task_done()
 
-            i = 0
-            while i < self.max_tool_calls:
-                if self._steer and not self.queue.empty():
-                    self._steer = False
-                    break
+    async def _process_message(self, message: Message) -> None:
+        """Process one queued user message through the chat and tool
+            loop, persisting every message to the session database.
+        """
+        self._steer = False
+        self.history.append(message)
+        saved = None
+        if self.session is not None:
+            saved = self.session.add_message(
+                self.model, self.phase, message
+            )
+            message.sequence = saved.sequence
+        stream_response = self.stream_response
 
-                if self.use_xml:
-                    request = xml_workaround_chat_adapter(
-                        phase_instructions=self.system or "",
-                        messages=list(self.history),
-                        tools=self.tools,
-                        model_name=self.model,
-                    )
-                else:
-                    request = tool_enabled_chat_adapter(
-                        phase_instructions=self.system or "",
-                        messages=list(self.history),
-                        tools=self.tools,
-                        model_name=self.model,
-                    )
-                request.stream = stream_response
-                request.options.reasoning_effort = self.effort
+        i = 0
+        while i < self.max_tool_calls:
+            if self._steer and not self.queue.empty():
+                self._steer = False
+                break
 
-                try:
-                    response = await self.client.chat(request)
-
-                    if stream_response:
-                        assistant = await self._stream_response(response)
-                    else:
-                        assistant = await self._print_response(response)
-
-                except asyncio.CancelledError:
-                    raise
-                except Exception as error:
-                    self.history.pop()
-                    await self.console.write_stream(f"{RED}[error] {error}{RESET}\n")
-                    if self.verbose:
-                        await self.console.write_stream(
-                            f"{MAGENTA}{traceback.format_exc()}{RESET}\n"
-                        )
-                    break
-
-                self.history.append(assistant)
-
-                if not assistant.tool_calls:
-                    break
-
-                for tc in assistant.tool_calls:
-                    i += 1
-                    try:
-                        result = await execute_tool_call(
-                            tc, self.session, {t.name for t in self.tools}
-                        )
-                    except Exception as error:
-                        result = f"Tool execution error: {error}"
-                    if self.verbose:
-                        await self.console.write_stream(
-                            f"{YELLOW}"
-                            f"<tool name={tc.function.name} callid={tc.call_id}>\n"
-                            f"{render_tool_result(result)}\n</tool>{RESET}\n"
-                        )
-                    self.history.append(Message(
-                        role=Role.TOOL,
-                        content=render_tool_result(result),
-                        tool_name=tc.function.name,
-                        call_id=tc.call_id,
-                    ))
-
-            self._steer = False
-
-            if i >= self.max_tool_calls:
-                await self.console.write_line(
-                    "[loop]: max_tool_calls reached or exceeded"
+            if self.use_xml:
+                request = xml_workaround_chat_adapter(
+                    phase_instructions=self.system or "",
+                    messages=list(self.history),
+                    tools=self.tools,
+                    model_name=self.model,
                 )
+            else:
+                request = tool_enabled_chat_adapter(
+                    phase_instructions=self.system or "",
+                    messages=list(self.history),
+                    tools=self.tools,
+                    model_name=self.model,
+                )
+            request.stream = stream_response
+            request.options.reasoning_effort = self.effort
+
+            try:
+                response = await self.client.chat(request)
+
+                if stream_response:
+                    assistant = await self._stream_response(response)
+                else:
+                    assistant = await self._print_response(response)
+
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                self.history.pop()
+                if saved is not None:
+                    self.session.clear_history(
+                        phase=self.phase,
+                        after_sequence=saved.sequence - 1,
+                    )
+                await self.console.write_stream(
+                    f"{RED}[error] {error}{RESET}\n"
+                )
+                if self.verbose:
+                    await self.console.write_stream(
+                        f"{MAGENTA}{traceback.format_exc()}{RESET}\n"
+                    )
+                break
+
+            self.history.append(assistant)
+            if self.session is not None:
+                self.session.add_message(
+                    self.model, self.phase, assistant
+                )
+
+            if not assistant.tool_calls:
+                break
+
+            for tc in assistant.tool_calls:
+                i += 1
+                try:
+                    result = await execute_tool_call(
+                        tc, self.session, {t.name for t in self.tools}
+                    )
+                except Exception as error:
+                    result = f"Tool execution error: {error}"
+                if self.verbose:
+                    await self.console.write_stream(
+                        f"{YELLOW}"
+                        f"<tool name={tc.function.name} "
+                        f"callid={tc.call_id}>\n"
+                        f"{render_tool_result(result)}\n</tool>{RESET}\n"
+                    )
+                tool_message = Message(
+                    role=Role.TOOL,
+                    content=render_tool_result(result),
+                    tool_name=tc.function.name,
+                    call_id=tc.call_id,
+                )
+                self.history.append(tool_message)
+                if self.session is not None:
+                    saved_tool = self.session.add_message(
+                        self.model, self.phase, tool_message
+                    )
+                    tool_message.sequence = saved_tool.sequence
+
+        self._steer = False
+
+        if i >= self.max_tool_calls:
+            await self.console.write_line(
+                "[loop]: max_tool_calls reached or exceeded"
+            )
 
     async def _stream_response(
             self, stream: AsyncGenerator[ChatResponseChunk, None],
