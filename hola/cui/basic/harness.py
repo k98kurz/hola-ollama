@@ -78,6 +78,7 @@ class ChatHarness:
         self._register_slash_commands()
         self.effort = None
         self.show_stats = True
+        self._steer = False
 
     def slash(self, command: str, description: str = ''):
         """Decorator for registering a slash command. Calls
@@ -272,6 +273,58 @@ class ChatHarness:
                 "Usage: /log [debug|info|warning|error|critical]"
             )
 
+        @self.slash("steer", "interject during tool loops")
+        async def steer(text: str):
+            msg = text[6:].strip()
+            if msg:
+                if self.queue.empty():
+                    self.queue.put_nowait(
+                        Message(role=Role.USER, content=msg)
+                    )
+                else:
+                    self.queue._queue.appendleft(
+                        Message(role=Role.USER, content=msg)
+                    )
+                await self.console.write_line(f"steered: {msg}")
+            self._steer = True
+
+        @self.slash("queue", "show queued prompts")
+        async def show_queue(_: str):
+            items = list(self.queue._queue)
+            if not items:
+                await self.console.write_line("queue is empty")
+                return
+            for i, msg in enumerate(items, 1):
+                await self.console.write_line(f"{i}: {msg.content}")
+
+        @self.slash("nvm", "remove a queued prompt and cancel steering")
+        @self.slash("nevermind", "remove a queued prompt and cancel steering")
+        async def nvm(text: str):
+            self._steer = False
+            items = self.queue._queue
+            if not items:
+                await self.console.write_line("queue is empty")
+                return
+            parts = text.split()
+            if len(parts) < 2:
+                removed = items.pop()
+                await self.console.write_line(
+                    f"removed queued prompt: {removed.content}"
+                )
+                return
+            try:
+                idx = int(parts[1])
+            except ValueError:
+                await self.console.write_line("index must be a number")
+                return
+            if idx < 1 or idx > len(items):
+                await self.console.write_line("invalid index")
+                return
+            del items[idx - 1]
+            await self.console.write_line(
+                f"removed queued prompt {idx}"
+            )
+
         @self.slash("help", "show slash command help")
         @self.slash("?", "show slash command help")
         async def help(text: str):
@@ -412,11 +465,16 @@ class ChatHarness:
         """
         while True:
             message = await self.queue.get()
+            self._steer = False
             self.history.append(message)
             stream_response = self.stream_response
 
             i = 0
             while i < self.max_tool_calls:
+                if self._steer and not self.queue.empty():
+                    self._steer = False
+                    break
+
                 if self.use_xml:
                     request = xml_workaround_chat_adapter(
                         phase_instructions=self.system or "",
@@ -478,6 +536,8 @@ class ChatHarness:
                         tool_name=tc.function.name,
                         call_id=tc.call_id,
                     ))
+
+            self._steer = False
 
             if i >= self.max_tool_calls:
                 await self.console.write_line(
