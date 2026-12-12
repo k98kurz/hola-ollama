@@ -478,32 +478,51 @@ async def ls(
     if not path_obj.is_dir():
         raise ToolExecutionError(f"Not a directory: {path_obj}")
 
-    gen = _ls_gen(path_obj, l, a, R, t, S, r)
+    gen = _ls_gen(path_obj, Path(session.cwd), l, a, R, t, S, r)
     return await asyncio.to_thread(paginate, gen, offset, limit)
 
-def _ls_entry_line(entry: Path, l: bool) -> str:
-    """Render one `ls` result line for `entry`, using long format when
-        `l` is set and degrading to `?` fields when `stat` fails.
+def _ls_entry_line(entry: Path, display: str, l: bool) -> str:
+    """Render one `ls` line for `entry` shown as `display`, using long
+        format when `l` is set and degrading to `?` fields when `stat`
+        fails.
     """
     if not l:
-        return entry.name
+        return display
     try:
         stat_info = entry.stat()
         perms = stat.filemode(stat_info.st_mode)
         mtime = time.strftime(
             "%b %d %H:%M", time.localtime(stat_info.st_mtime)
         )
-        return f"{perms}  {stat_info.st_size:6d}  {mtime}  {entry.name}"
+        return f"{perms}  {stat_info.st_size:6d}  {mtime}  {display}"
     except OSError:
-        return f"??????????  ??????  ?????????  {entry.name}"
+        return f"??????????  ??????  ?????????  {display}"
+
+def _display_path(path: Path, cwd: Path) -> str:
+    """Render `path` relative to `cwd` for a listing: a `./`-prefixed
+        path under `cwd` (just `.` for `cwd` itself), or the absolute
+        path when it lives elsewhere.
+    """
+    try:
+        rel = path.relative_to(cwd)
+    except ValueError:
+        return str(path)
+    if str(rel) == ".":
+        return "."
+    return f"./{rel}"
 
 def _ls_gen(
-        path_obj: Path, l: bool, a: bool, R: bool, t: bool, S: bool, r: bool,
+        path_obj: Path, cwd: Path, l: bool, a: bool, R: bool,
+        t: bool, S: bool, r: bool,
     ) -> Iterator[str]:
     """Lazily yield `ls` result lines for `path_obj`, descending into
-        subdirectories only when `R` is set. The walk halts as soon as
-        the consumer closes the generator, so a page never costs more
-        than walking what it shows.
+        subdirectories only when `R` is set. Every line is a
+        self-contained path relative to `cwd`. With `R`, each
+        subdirectory's entries appear under their own
+        `Listing {path}/` header, preceded by a blank line separating
+        the groups. The walk halts as soon as the consumer closes the
+        generator, so a page never costs more than walking what it
+        shows.
     """
     def entries_of(dir_path: Path) -> list[Path]:
         entries = sorted(dir_path.iterdir(), key=lambda x: x.name.lower())
@@ -517,19 +536,24 @@ def _ls_gen(
             entries.reverse()
         return entries
 
-    def descend(dir_path: Path, prefix: str) -> Iterator[str]:
+    def entry_display(entry: Path) -> str:
+        display = _display_path(entry, cwd)
+        return display + "/" if entry.is_dir() else display
+
+    def descend(dir_path: Path) -> Iterator[str]:
         entries = entries_of(dir_path)
         for entry in entries:
-            yield _ls_entry_line(entry, l)
+            yield _ls_entry_line(entry, entry_display(entry), l)
         if not R:
             return
         for entry in sorted(entries, key=lambda x: x.name.lower()):
             if entry.is_dir() and (a or not entry.name.startswith(".")):
-                yield f"{prefix}{entry.name}:"
-                yield from descend(entry, f"{prefix}{entry.name}/")
+                yield ""
+                yield f"Listing {_display_path(entry, cwd)}/"
+                yield from descend(entry)
 
-    yield f"{path_obj}:"
-    yield from descend(path_obj, "")
+    yield f"Listing {_display_path(path_obj, cwd)}/"
+    yield from descend(path_obj)
 
 
 @tool(name="edit", description="Replace text in file")

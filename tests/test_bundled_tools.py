@@ -956,8 +956,9 @@ class TestLs(TestSessionBase):
                 ),
             )
             result = await execute_tool_call(call, self.session)
-            self.assertIn("test.txt", result)
-            self.assertIn("testdir", result)
+            self.assertIn("Listing ./", result)
+            self.assertIn("./test.txt", result)
+            self.assertIn("./testdir/", result)
             self.assertNotIn(".hidden", result)
 
             test_file.unlink()
@@ -1004,18 +1005,26 @@ class TestLs(TestSessionBase):
             nested_dir.mkdir(parents=True)
             (nested_dir / "file.txt").write_text("content")
 
-            call = ToolCall(
-                function=ToolCallFunction(
-                    name="ls",
-                    arguments={"path": ".", "R": True},
-                ),
-            )
-            result = await execute_tool_call(call, self.session)
-            self.assertIn("dir1:", result)
-            self.assertIn("dir1/dir2:", result)
-            self.assertIn("file.txt", result)
+            try:
+                call = ToolCall(
+                    function=ToolCallFunction(
+                        name="ls",
+                        arguments={"path": ".", "R": True},
+                    ),
+                )
+                result = await execute_tool_call(call, self.session)
 
-            shutil.rmtree(Path(self.session.dbsession.cwd) / "dir1")
+                assert result[0] == "Listing ./"
+                for line in (
+                    "./dir1/", "Listing ./dir1/", "./dir1/dir2/",
+                    "Listing ./dir1/dir2/", "./dir1/dir2/file.txt",
+                ):
+                    assert result.count(line) == 1
+                for i, line in enumerate(result):
+                    if i > 0 and line.startswith("Listing "):
+                        assert result[i - 1] == ""
+            finally:
+                shutil.rmtree(Path(self.session.dbsession.cwd) / "dir1")
 
         asyncio.run(test())
 
@@ -1045,12 +1054,16 @@ class TestLs(TestSessionBase):
                 tail = await page(8, 3)
 
                 assert first == [
-                    f"{test_dir}:", "f00.txt", "f01.txt",
+                    "Listing ./lstestdir/", "./lstestdir/f00.txt",
+                    "./lstestdir/f01.txt",
                     PAGE_NOTICE_TEMPLATE.format(
                         unit="entries", start=0, end=2, next_offset=3,
                     ),
                 ]
-                assert tail == ["f07.txt", "f08.txt", "f09.txt"]
+                assert tail == [
+                    "./lstestdir/f07.txt", "./lstestdir/f08.txt",
+                    "./lstestdir/f09.txt",
+                ]
             finally:
                 shutil.rmtree(test_dir)
 

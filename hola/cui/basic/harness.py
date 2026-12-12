@@ -8,6 +8,7 @@ from logging import getLevelName
 from typing import Awaitable, Callable
 from hola.client import BaseClient
 from hola.errors import type_assert, value_assert
+from hola.helpers import render_tool_result
 from hola.logger import get_log_level, log_method_calls, set_log_level
 from hola.prompts.adapters import (
     tool_enabled_chat_adapter, xml_workaround_chat_adapter
@@ -218,7 +219,7 @@ class ChatHarness:
                     )
                 except Exception as e:
                     result = e
-                await self.console.write_line(f"{result}")
+                await self.console.write_line(f"{render_tool_result(result)}")
                 return
 
             lines = []
@@ -468,12 +469,12 @@ class ChatHarness:
                     if self.verbose:
                         await self.console.write_stream(
                             f"{YELLOW}"
-                            f"<tool name={tc.function.name} callid={tc.call_id}>"
-                            f"{result}</tool>{RESET}\n"
+                            f"<tool name={tc.function.name} callid={tc.call_id}>\n"
+                            f"{render_tool_result(result)}\n</tool>{RESET}\n"
                         )
                     self.history.append(Message(
                         role=Role.TOOL,
-                        content=str(result),
+                        content=render_tool_result(result),
                         tool_name=tc.function.name,
                         call_id=tc.call_id,
                     ))

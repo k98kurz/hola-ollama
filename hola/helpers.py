@@ -1,4 +1,5 @@
 from hashlib import sha256
+import json
 import secrets
 
 
@@ -30,3 +31,24 @@ def random_b62(length: int) -> str:
 def make_call_id(length: int = 16) -> str:
     """Generate a base 62 call ID."""
     return "call_" + random_b62(length)
+
+
+def render_tool_result(result: object) -> str:
+    """Render a tool result as text for an LLM prompt. A string passes
+        through unchanged; a list of strings becomes newline-separated
+        lines; `None` becomes an empty string; a `BaseException` renders
+        as its message; any other value is serialized as JSON, falling
+        back to `repr` when serialization fails.
+    """
+    if isinstance(result, str):
+        return result
+    if isinstance(result, list) and all(isinstance(x, str) for x in result):
+        return "\n".join(result)
+    if result is None:
+        return ""
+    if isinstance(result, BaseException):
+        return str(result)
+    try:
+        return json.dumps(result, default=str, ensure_ascii=False)
+    except Exception:
+        return repr(result)
