@@ -13,6 +13,10 @@ from hola.logger import get_log_level, log_method_calls, set_log_level
 from hola.prompts.adapters import (
     tool_enabled_chat_adapter, xml_workaround_chat_adapter
 )
+from hola.session import (
+    Session, create_session, delete_session, list_sessions, session_exists
+)
+from hola.session.exceptions import SessionNotFoundError
 from hola.tools.compat import process_assistant_message
 from hola.tools.core import execute_tool_call
 from hola.tools.types import ToolCall, ToolCallFunction, ToolDefinition
@@ -26,6 +30,20 @@ import traceback
 
 
 AGENT_PHASE = "AGENT"
+
+
+async def confirm_create_session(session_id: str) -> bool:
+    """Prompt the user on stdin to create a missing session. Returns
+        True unless the answer is `n` or `no`; EOF is treated as a
+        refusal.
+    """
+    try:
+        answer = await asyncio.to_thread(
+            input, f"Session \"{session_id}\" not found. Create it? [Y/n]: "
+        )
+    except EOFError:
+        return False
+    return answer.strip().lower() not in ("n", "no")
 
 
 def _param_schema_type(v: dict) -> str:
@@ -88,6 +106,7 @@ class ChatHarness:
         self.effort = None
         self.show_stats = True
         self._steer = False
+        self._processing = False
 
     def slash(self, command: str, description: str = ''):
         """Decorator for registering a slash command. Calls
@@ -182,6 +201,8 @@ class ChatHarness:
 
         @self.slash("rollback", "rollback the message history one turn")
         async def rollback(_: str):
+            if await self._refuse_if_busy():
+                return
             if not self.history:
                 await self.console.write_line("nothing to roll back")
                 return
@@ -251,10 +272,87 @@ class ChatHarness:
         @self.slash("clear", "start new session")
         @self.slash("new", "start new session")
         async def clear(_: str):
+            if await self._refuse_if_busy():
+                return
             self.history.clear()
             if self.session is not None:
                 self.session.clear_history(phase=self.phase)
             await self.console.write_line("Session history cleared")
+
+        @self.slash(
+            "session", "manage sessions: /session [list|rm {id}|switch {id}]"
+        )
+        async def session(text: str):
+            if self.session is None:
+                await self.console.write_line("no session configured")
+                return
+            portable = self.session.portable
+            parts = text.split(maxsplit=2)
+            sub = parts[1] if len(parts) > 1 else ""
+            if sub in ("rm", "switch") and await self._refuse_if_busy():
+                return
+            if not sub:
+                ids = list_sessions(portable)
+                await self.console.write_line(
+                    f"current: {self.session.session_id}"
+                )
+                await self.console.write_line(f"sessions: {len(ids)}")
+                await self.console.write_line("recent:")
+                for sid in sorted(ids)[-5:]:
+                    await self.console.write_line(f"  {sid}")
+                return
+            if sub == "list":
+                ids = list_sessions(portable)
+                if not ids:
+                    await self.console.write_line("no sessions")
+                    return
+                for sid in sorted(ids):
+                    await self.console.write_line(sid)
+                return
+            if sub == "rm":
+                if len(parts) < 3:
+                    await self.console.write_line("usage: /session rm {id}")
+                    return
+                target = parts[2]
+                try:
+                    delete_session(target, portable)
+                except SessionNotFoundError:
+                    await self.console.write_line(
+                        f"session '{target}' not found"
+                    )
+                    return
+                if target == self.session.session_id:
+                    new = create_session(portable=portable)
+                    await self.rebind_session(new)
+                    await self.console.write_line(
+                        f"deleted {target}; started new session "
+                        f"{new.session_id}"
+                    )
+                else:
+                    await self.console.write_line(f"deleted {target}")
+                return
+            if sub == "switch":
+                if len(parts) < 3:
+                    await self.console.write_line(
+                        "usage: /session switch {id}"
+                    )
+                    return
+                target = parts[2]
+                if target == self.session.session_id:
+                    await self.console.write_line(
+                        f"already on session {target}"
+                    )
+                    return
+                if not session_exists(target, portable):
+                    if not await confirm_create_session(target):
+                        return
+                new = Session(target, portable=portable)
+                await self.rebind_session(new)
+                await self.console.write_line(f"switched to session {target}")
+                return
+            await self.console.write_line(
+                "usage: /session [list|rm {id}|switch {id}]"
+            )
 
         @self.slash("block", "enter block input mode")
         async def toggle_block_input(_: str):
@@ -360,6 +458,15 @@ class ChatHarness:
             for k,v in commands.items():
                 await self.console.write_line(f"{k}: {v}")
 
+    async def _refuse_if_busy(self) -> bool:
+        """Write the busy refusal and return True when the worker is
+            mid-turn; otherwise do nothing and return False.
+        """
+        if not self._processing:
+            return False
+        await self.console.write_line("cannot while the agent is running")
+        return True
+
     async def handle_slash_command(self, text: str) -> bool | None:
         command = text.split()[0]
         if command not in self.slash_commands:
@@ -425,6 +532,14 @@ class ChatHarness:
         self.queue.put_nowait(Message(role=Role.USER, content=text))
         await self.console.write_line("\n")
 
+    async def rebind_session(self, session: SessionProtocol) -> None:
+        """Switch the active session, reload the phase history from
+            it, and reprint the conversation.
+        """
+        self.session = session
+        self.history = session.get_history(self.phase)
+        await self.reprint()
+
     async def run(self) -> None:
         """Read input until `/quit` or EOF. The worker is cancelled
             immediately when input ends. Restored database history
@@ -483,9 +598,11 @@ class ChatHarness:
         """
         while True:
             message = await self.queue.get()
+            self._processing = True
             try:
                 await self._process_message(message)
             finally:
+                self._processing = False
                 self.queue.task_done()
 
     async def _process_message(self, message: Message) -> None:

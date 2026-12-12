@@ -20,6 +20,8 @@ source venv/bin/activate  # REQUIRED before ALL Python commands
 # Testing & Building Convention
 
 - Do NOT embed magic strings/values throughout control logic.
+- Do NOT create infinite constants for strings or numbers that appear in only one
+  or two places. Constants are for control logic, i.e. `if` conditions.
 - Do NOT assume that every method must be private (prefixed with `_`). ALWAYS use
   ordinary method names unless you have a specific reason not to.
 - When writing ephemeral test code, use a minimum number of print statements to

@@ -1,0 +1,423 @@
+"""
+Tests for database-backed persistence in the basic CUI harness,
+driven end-to-end by the fake Ollama server in scripts/.
+"""
+
+from contextlib import suppress
+from hola.client import ClientConfig
+from hola.cui.basic import AGENT_PHASE, ChatHarness, Console
+from hola.cui.basic import ainput
+from hola.ollama.client import OllamaClient
+from hola.session import Session, session_exists
+from hola.session.exceptions import SessionNotFoundError
+from hola.session.storage import initialize
+from hola.tools import get_tool, tool
+from hola.types import Message, Role
+from pathlib import Path
+import asyncio
+import importlib.util
+import io
+import shutil
+import sys
+import time
+import unittest
+
+
+_scripts = Path(__file__).resolve().parent.parent / 'scripts'
+_spec = importlib.util.spec_from_file_location(
+    'fake_server', _scripts / 'fake_server.py'
+)
+fake_server = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(fake_server)
+
+TEST_MODEL = "granite4.1:3b"
+NO_TOOLS_CONTROL = "0,0,1,0"
+TOOL_CONTROL = '0,0,1,2,harness_db_echo {"text": "hi"}'
+SLOW_CONTROL = "2,0,1,0"
+DEAD_URL = "http://127.0.0.1:1"
+BUSY_REFUSAL = "cannot while the agent is running"
+
+
+@tool(name="harness_db_echo", description="Echo the input text")
+async def echo_tool(text: str) -> str:
+    """Return the text prefixed with `echo:`."""
+    return f"echo: {text}"
+
+
+class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
+    """Harness/database integration tests against a live fake
+        server, using portable sessions in a scratch `.hola` dir.
+    """
+    @classmethod
+    def setUpClass(cls):
+        cls.server, cls.thread = fake_server.start_server(port=0)
+        host, port = cls.server.server_address[:2]
+        cls.url = f"http://{host}:{port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        initialize(True)
+        self.session_id = f"test_harness_{time.time_ns()}"
+        self.session = Session(self.session_id, portable=True)
+        self.client = OllamaClient(base_url=self.url)
+        self._real_stdout = ainput.stdout
+        ainput.stdout = io.StringIO()
+
+    async def asyncTearDown(self):
+        ainput.stdout = self._real_stdout
+        await self.client.close()
+        self.session.delete()
+        hola_dir = Path.cwd() / ".hola"
+        if hola_dir.exists():
+            shutil.rmtree(hola_dir)
+
+    def make_harness(self, client=None, system=NO_TOOLS_CONTROL,
+                     tools=None):
+        console = Console("you> ")
+        return ChatHarness(
+            client or self.client, TEST_MODEL, console,
+            system=system, show_thinking=False,
+            tools=tools or [], session=self.session,
+        )
+
+    async def run_turns(self, harness, prompts, timeout=15):
+        """Drive the harness worker with prompts, waiting for each
+            message cycle to finish before submitting the next.
+        """
+        worker = asyncio.create_task(harness._worker())
+        try:
+            for prompt in prompts:
+                await harness.submit(prompt)
+                await asyncio.wait_for(harness.queue.join(), timeout)
+        finally:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
+
+    async def test_persists_user_and_assistant(self):
+        harness = self.make_harness()
+        await self.run_turns(harness, ["hello"])
+
+        history = self.session.get_history(AGENT_PHASE)
+        assert [m.role for m in history] == [Role.USER, Role.ASSISTANT]
+        assert history[0].content == "hello"
+        assert history[1].content.startswith("content ")
+        assert history[1].model == TEST_MODEL
+        assert history[0].sequence < history[1].sequence
+
+    async def test_persists_tool_loop(self):
+        tools = [get_tool("harness_db_echo")]
+        harness = self.make_harness(system=TOOL_CONTROL, tools=tools)
+        await self.run_turns(harness, ["run the loop"])
+
+        history = self.session.get_history(AGENT_PHASE)
+        assert [m.role for m in history] == [
+            Role.USER, Role.ASSISTANT, Role.TOOL,
+            Role.ASSISTANT, Role.TOOL, Role.ASSISTANT,
+        ]
+        first_call = history[1]
+        assert first_call.tool_calls, first_call.tool_calls
+        assert first_call.tool_calls[0].function.name == "harness_db_echo"
+        for m in (history[2], history[4]):
+            assert m.tool_name == "harness_db_echo"
+            assert m.call_id
+            assert m.content == "echo: hi"
+
+    async def test_auto_resume_loads_history(self):
+        first = self.make_harness()
+        await self.run_turns(first, ["hello"])
+
+        resumed = self.make_harness()
+        assert [m.role for m in resumed.history] == [
+            Role.USER, Role.ASSISTANT,
+        ]
+        await self.run_turns(resumed, ["again"])
+
+        history = self.session.get_history(AGENT_PHASE)
+        assert [m.role for m in history] == [
+            Role.USER, Role.ASSISTANT, Role.USER, Role.ASSISTANT,
+        ]
+        assert history[2].content == "again"
+
+    async def test_rollback_and_clear(self):
+        harness = self.make_harness()
+        await self.run_turns(harness, ["one", "two"])
+        assert len(self.session.get_history(AGENT_PHASE)) == 4
+
+        await harness.handle_slash_command("/rollback")
+        history = self.session.get_history(AGENT_PHASE)
+        assert [m.role for m in history] == [Role.USER, Role.ASSISTANT]
+        assert history[0].content == "one"
+        assert len(harness.history) == 2
+
+        await harness.handle_slash_command("/clear")
+        assert harness.history == []
+        assert self.session.get_history(AGENT_PHASE) == []
+
+    async def test_error_removes_persisted_user_message(self):
+        dead_config = ClientConfig(base_url=DEAD_URL, retry_delay=0.0)
+        dead = OllamaClient(config=dead_config)
+        harness = self.make_harness(client=dead)
+        # `_stream_response` swallows stream errors and keeps a
+        # partial assistant message; the cleanup branch only fires
+        # for non-streaming request failures.
+        harness.stream_response = False
+        try:
+            await self.run_turns(harness, ["hello"])
+        finally:
+            await dead.close()
+
+        assert self.session.get_history(AGENT_PHASE) == []
+        assert harness.history == []
+
+    async def test_processing_flag_blocks_mid_turn(self):
+        harness = self.make_harness(system=SLOW_CONTROL)
+        worker = asyncio.create_task(harness._worker())
+        try:
+            await harness.submit("hello")
+            for _ in range(300):
+                if harness._processing:
+                    break
+                await asyncio.sleep(0.01)
+            assert harness._processing
+
+            ainput.stdout = io.StringIO()
+            await harness.handle_slash_command("/clear")
+            out = ainput.stdout.getvalue()
+            assert BUSY_REFUSAL in out
+            assert "hello" in [m.content for m in harness.history]
+
+            await asyncio.wait_for(harness.queue.join(), 15)
+            assert not harness._processing
+        finally:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
+
+
+_USE_DEFAULT = object()
+
+
+class TestSessionCommands(unittest.IsolatedAsyncioTestCase):
+    """Tests for the `/session` slash command suite and session
+        rebinding, driven end-to-end without a live server.
+    """
+    def setUp(self):
+        initialize(True)
+        self.session_id = f"test_session_{time.time_ns()}"
+        self.session = Session(self.session_id, portable=True)
+        dead_config = ClientConfig(base_url=DEAD_URL, retry_delay=0.0)
+        self.client = OllamaClient(config=dead_config)
+        self._real_stdout = ainput.stdout
+        ainput.stdout = io.StringIO()
+        self._real_stdin = sys.stdin
+
+    async def asyncTearDown(self):
+        ainput.stdout = self._real_stdout
+        sys.stdin = self._real_stdin
+        await self.client.close()
+        with suppress(SessionNotFoundError):
+            self.session.delete()
+        hola_dir = Path.cwd() / ".hola"
+        if hola_dir.exists():
+            shutil.rmtree(hola_dir)
+
+    def make_harness(self, session=_USE_DEFAULT):
+        sess = self.session if session is _USE_DEFAULT else session
+        console = Console("you> ")
+        return ChatHarness(
+            self.client, TEST_MODEL, console,
+            system=NO_TOOLS_CONTROL, show_thinking=False,
+            tools=[], session=sess,
+        )
+
+    async def run_command(self, harness, text):
+        """Run a slash command, returning captured console output."""
+        ainput.stdout = io.StringIO()
+        await harness.handle_slash_command(text)
+        return ainput.stdout.getvalue()
+
+    async def test_summary_and_list(self):
+        extra = Session(f"extra_{time.time_ns()}", portable=True)
+        harness = self.make_harness()
+
+        out = await self.run_command(harness, "/session")
+        assert f"current: {self.session_id}" in out
+        assert "sessions: 2" in out
+
+        out = await self.run_command(harness, "/session list")
+        assert self.session_id in out
+        assert extra.session_id in out
+
+    async def test_rm_other_and_missing(self):
+        victim = Session(f"victim_{time.time_ns()}", portable=True)
+        harness = self.make_harness()
+
+        out = await self.run_command(
+            harness, f"/session rm {victim.session_id}"
+        )
+        assert f"deleted {victim.session_id}" in out
+        assert not session_exists(victim.session_id, True)
+        assert harness.session.session_id == self.session_id
+
+        out = await self.run_command(harness, "/session rm ghost")
+        assert "session 'ghost' not found" in out
+
+    async def test_rm_current_rebinds(self):
+        harness = self.make_harness()
+        out = await self.run_command(harness, f"/session rm {self.session_id}")
+        assert not session_exists(self.session_id, True)
+        new_id = harness.session.session_id
+        assert new_id != self.session_id
+        assert session_exists(new_id, True)
+        assert "started new session" in out
+
+    async def test_switch_loads_history(self):
+        other = Session(f"other_{time.time_ns()}", portable=True)
+        other.add_message(
+            TEST_MODEL, AGENT_PHASE, Message(role=Role.USER, content="hi")
+        )
+        harness = self.make_harness()
+
+        out = await self.run_command(
+            harness, f"/session switch {other.session_id}"
+        )
+        assert harness.session.session_id == other.session_id
+        assert [m.content for m in harness.history] == ["hi"]
+        assert f"switched to session {other.session_id}" in out
+
+        out = await self.run_command(
+            harness, f"/session switch {other.session_id}"
+        )
+        assert "already on session" in out
+
+    async def test_switch_unknown_creates_or_refuses(self):
+        harness = self.make_harness()
+        real_out = sys.stdout
+        try:
+            sys.stdout = io.StringIO()
+            sys.stdin = io.StringIO("Y\n")
+            await harness.handle_slash_command("/session switch brand_new")
+            assert session_exists("brand_new", True)
+            assert harness.session.session_id == "brand_new"
+
+            sys.stdin = io.StringIO("n\n")
+            await harness.handle_slash_command("/session switch refused")
+            assert not session_exists("refused", True)
+            assert harness.session.session_id == "brand_new"
+
+            sys.stdin = io.StringIO("")
+            await harness.handle_slash_command("/session switch eof_refused")
+            assert not session_exists("eof_refused", True)
+            assert harness.session.session_id == "brand_new"
+        finally:
+            sys.stdout = real_out
+
+    async def test_usage_and_no_session(self):
+        harness = self.make_harness()
+        out = await self.run_command(harness, "/session rm")
+        assert "usage: /session rm {id}" in out
+        out = await self.run_command(harness, "/session switch")
+        assert "usage: /session switch {id}" in out
+        out = await self.run_command(harness, "/session bogus")
+        assert "usage: /session [list|rm {id}|switch {id}]" in out
+
+        orphan = self.make_harness(session=None)
+        out = await self.run_command(orphan, "/session")
+        assert "no session configured" in out
+
+
+class TestWorkerIdleGuard(unittest.IsolatedAsyncioTestCase):
+    """History/session-mutating slash commands are refused while the
+        worker is mid-turn, and proceed when idle.
+    """
+    def setUp(self):
+        initialize(True)
+        self.session_id = f"test_guard_{time.time_ns()}"
+        self.session = Session(self.session_id, portable=True)
+        dead_config = ClientConfig(base_url=DEAD_URL, retry_delay=0.0)
+        self.client = OllamaClient(config=dead_config)
+        self._real_stdout = ainput.stdout
+        ainput.stdout = io.StringIO()
+        self._real_stdin = sys.stdin
+
+    async def asyncTearDown(self):
+        ainput.stdout = self._real_stdout
+        sys.stdin = self._real_stdin
+        await self.client.close()
+        with suppress(SessionNotFoundError):
+            self.session.delete()
+        hola_dir = Path.cwd() / ".hola"
+        if hola_dir.exists():
+            shutil.rmtree(hola_dir)
+
+    def make_harness(self):
+        console = Console("you> ")
+        return ChatHarness(
+            self.client, TEST_MODEL, console,
+            system=NO_TOOLS_CONTROL, show_thinking=False,
+            tools=[], session=self.session,
+        )
+
+    async def run_command(self, harness, text):
+        """Run a slash command, returning captured console output."""
+        ainput.stdout = io.StringIO()
+        await harness.handle_slash_command(text)
+        return ainput.stdout.getvalue()
+
+    def seed(self, harness):
+        """Add one user message to the session and reload it."""
+        self.session.add_message(
+            TEST_MODEL, AGENT_PHASE, Message(role=Role.USER, content="seed")
+        )
+        harness.history.extend(self.session.get_history(AGENT_PHASE))
+
+    async def test_mutations_refused_while_busy(self):
+        harness = self.make_harness()
+        self.seed(harness)
+        victim = Session(f"victim_{time.time_ns()}", portable=True)
+        other = Session(f"other_{time.time_ns()}", portable=True)
+        harness._processing = True
+
+        for cmd in ("/clear", "/new", "/rollback"):
+            out = await self.run_command(harness, cmd)
+            assert BUSY_REFUSAL in out
+            assert [m.content for m in harness.history] == ["seed"]
+
+        out = await self.run_command(
+            harness, f"/session rm {victim.session_id}"
+        )
+        assert BUSY_REFUSAL in out
+        assert session_exists(victim.session_id, True)
+
+        out = await self.run_command(
+            harness, f"/session switch {other.session_id}"
+        )
+        assert BUSY_REFUSAL in out
+        assert harness.session.session_id == self.session_id
+
+    async def test_readonly_allowed_while_busy(self):
+        harness = self.make_harness()
+        harness._processing = True
+
+        out = await self.run_command(harness, "/session")
+        assert BUSY_REFUSAL not in out
+        assert f"current: {self.session_id}" in out
+
+        out = await self.run_command(harness, "/session list")
+        assert BUSY_REFUSAL not in out
+        assert self.session_id in out
+
+    async def test_mutation_allowed_when_idle(self):
+        harness = self.make_harness()
+        self.seed(harness)
+        harness._processing = False
+
+        out = await self.run_command(harness, "/clear")
+        assert BUSY_REFUSAL not in out
+        assert "Session history cleared" in out
+        assert harness.history == []

@@ -122,6 +122,16 @@ class TokenEstimatable(Protocol):
 class SessionProtocol(Protocol):
     """Minimal session interface for tool execution."""
     @property
+    def session_id(self) -> str:
+        """The unique session identifier."""
+        ...
+
+    @property
+    def portable(self) -> bool:
+        """Whether the session uses portable (CWD-local) storage."""
+        ...
+
+    @property
     def cwd(self) -> str:
         """Current working directory."""
         ...

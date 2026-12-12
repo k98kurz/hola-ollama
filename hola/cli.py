@@ -1,6 +1,8 @@
 from pathlib import Path
 from importlib.resources import files
-from hola.cui.basic.chat import DEFAULT_HOST, DEFAULT_MODEL, run_chat
+from hola.cui.basic.chat import (
+    DEFAULT_HOST, DEFAULT_MODEL, DEFAULT_SESSION, run_chat
+)
 from hola.tools import get_tool, list_tools
 from hola.tools.types import ToolDefinition
 import argparse
@@ -188,6 +190,15 @@ def main() -> None:
         choices=['debug', 'info', 'warning', 'error', 'critical'],
         default=None,
     )
+    chat_parser.add_argument(
+        '--session',
+        metavar='ID',
+        help=(
+            "Session ID to use; prompts to create it if missing "
+            f"(default: {DEFAULT_SESSION})"
+        ),
+        default=DEFAULT_SESSION,
+    )
 
     # Add subcommands
     subparsers.add_parser(
@@ -262,6 +273,7 @@ def main() -> None:
                     use_ollama=args.ollama, use_xml=args.xml,
                     global_config=args.global_config,
                     log_level=args.log_level,
+                    session_id=args.session,
                 )
             )
         except KeyboardInterrupt:
