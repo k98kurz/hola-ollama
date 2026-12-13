@@ -90,6 +90,16 @@ class Session:
     task_sequences: dict[str, int] = field(default_factory=dict)
 
     @property
+    def name(self) -> str | None:
+        """The session's display name."""
+        return self.dbsession.name
+
+    @name.setter
+    def name(self, val: str | None) -> None:
+        self.dbsession.name = val
+        self.dbsession.save()
+
+    @property
     def cwd(self) -> str:
         """Current working directory."""
         return self.dbsession.cwd

@@ -14,7 +14,8 @@ from hola.prompts.adapters import (
     tool_enabled_chat_adapter, xml_workaround_chat_adapter
 )
 from hola.session import (
-    Session, create_session, delete_session, list_sessions, session_exists
+    Session, create_session, delete_session, list_sessions_with_names,
+    session_exists
 )
 from hola.session.exceptions import SessionNotFoundError
 from hola.tools.compat import process_assistant_message
@@ -269,8 +270,7 @@ class ChatHarness:
                 lines.append(f"{t.name}: {json.dumps(params, indent=1)}")
             await self.console.write_line("\n".join(lines))
 
-        @self.slash("clear", "start new session")
-        @self.slash("new", "start new session")
+        @self.slash("clear", "clear the current session's history")
         async def clear(_: str):
             if await self._refuse_if_busy():
                 return
@@ -279,8 +279,20 @@ class ChatHarness:
                 self.session.clear_history(phase=self.phase)
             await self.console.write_line("Session history cleared")
 
+        @self.slash("new", "start a new session")
+        async def new(_: str):
+            if await self._refuse_if_busy():
+                return
+            portable = self.session.portable if self.session else True
+            sess = create_session(portable=portable)
+            await self.rebind_session(sess)
+            await self.console.write_line(
+                f"started new session {sess.session_id}"
+            )
+
         @self.slash(
-            "session", "manage sessions: /session [list|rm {id}|switch {id}]"
+            "session", "manage sessions: /session "
+            "[list|name [str]|rm {id}|switch {id}]"
         )
         async def session(text: str):
             if self.session is None:
@@ -289,25 +301,36 @@ class ChatHarness:
             portable = self.session.portable
             parts = text.split(maxsplit=2)
             sub = parts[1] if len(parts) > 1 else ""
-            if sub in ("rm", "switch") and await self._refuse_if_busy():
+            if (   sub in ("name", "rm", "switch")
+                    and await self._refuse_if_busy()
+                ):
                 return
             if not sub:
-                ids = list_sessions(portable)
+                pairs = list_sessions_with_names(portable)
                 await self.console.write_line(
                     f"current: {self.session.session_id}"
                 )
-                await self.console.write_line(f"sessions: {len(ids)}")
+                await self.console.write_line(f"sessions: {len(pairs)}")
                 await self.console.write_line("recent:")
-                for sid in sorted(ids)[-5:]:
-                    await self.console.write_line(f"  {sid}")
+                for sid, name in sorted(pairs)[-5:]:
+                    await self.console.write_line(f"  {sid} {name or ''}")
                 return
             if sub == "list":
-                ids = list_sessions(portable)
-                if not ids:
+                pairs = list_sessions_with_names(portable)
+                if not pairs:
                     await self.console.write_line("no sessions")
                     return
-                for sid in sorted(ids):
-                    await self.console.write_line(sid)
+                for sid, name in sorted(pairs):
+                    await self.console.write_line(f"  {sid} {name or ''}")
+                return
+            if sub == "name":
+                if len(parts) == 2:
+                    await self.console.write_line(
+                        f"name: {self.session.name or ''}"
+                    )
+                    return
+                self.session.name = parts[2]
+                await self.console.write_line(f"name set to {parts[2]}")
                 return
             if sub == "rm":
                 if len(parts) < 3:
@@ -351,7 +374,7 @@ class ChatHarness:
                 await self.console.write_line(f"switched to session {target}")
                 return
             await self.console.write_line(
-                "usage: /session [list|rm {id}|switch {id}]"
+                "usage: /session [list|name [str]|rm {id}|switch {id}]"
             )
 
         @self.slash("block", "enter block input mode")

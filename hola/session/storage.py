@@ -76,6 +76,16 @@ def list_sessions(portable: bool = False) -> list[str]:
     return [s.id for s in sessions]
 
 
+def list_sessions_with_names(
+        portable: bool = False
+    ) -> list[tuple[str, str | None]]:
+    """List all session IDs with their names."""
+    initialize(portable)
+
+    sessions = DBSession.query().get()
+    return [(s.id, s.name) for s in sessions]
+
+
 def session_exists(session_id: str, portable: bool = False) -> bool:
     """Check if session exists."""
     initialize(portable)

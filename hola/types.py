@@ -132,6 +132,15 @@ class SessionProtocol(Protocol):
         ...
 
     @property
+    def name(self) -> str | None:
+        """The session's display name."""
+        ...
+
+    @name.setter
+    def name(self, val: str | None) -> None:
+        ...
+
+    @property
     def cwd(self) -> str:
         """Current working directory."""
         ...

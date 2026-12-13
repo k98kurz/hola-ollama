@@ -42,6 +42,7 @@ from hola.session import (
     delete_session,
     get_session,
     list_sessions,
+    list_sessions_with_names,
     session_exists,
 )
 from hola.client import (

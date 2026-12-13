@@ -30,6 +30,7 @@ from hola.session.manager import (
     get_session,
     initialize,
     list_sessions,
+    list_sessions_with_names,
     session_exists,
 )
 from hola.session.session import Session

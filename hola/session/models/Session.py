@@ -12,10 +12,11 @@ class Session(SqlModel):
     table: str = 'sessions'
     id_column: str = 'id'
     columns: tuple[str,] = (
-        'id', 'cwd', 'config', 'metadata', 'state', 'permissions',
+        'id', 'cwd', 'name', 'config', 'metadata', 'state', 'permissions',
     )
     id: str
     cwd: str | None
+    name: str | None
     config: bytes | None
     metadata: bytes | None
     state: bytes | None

@@ -211,6 +211,15 @@ class FakeHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:
         """Silence the default stderr access log."""
 
+    def handle_one_request(self) -> None:
+        """Serve one request line, silently closing when the client
+            resets the connection instead of sending one.
+        """
+        try:
+            super().handle_one_request()
+        except (ConnectionResetError, BrokenPipeError):
+            self.close_connection = True
+
     def do_POST(self) -> None:
         """Route POST requests to the chat handler."""
         if self.path == "/api/chat":

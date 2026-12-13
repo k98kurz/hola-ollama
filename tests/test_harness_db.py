@@ -243,15 +243,17 @@ class TestSessionCommands(unittest.IsolatedAsyncioTestCase):
 
     async def test_summary_and_list(self):
         extra = Session(f"extra_{time.time_ns()}", portable=True)
+        extra.name = "the extra one"
         harness = self.make_harness()
 
         out = await self.run_command(harness, "/session")
         assert f"current: {self.session_id}" in out
         assert "sessions: 2" in out
+        assert f"  {extra.session_id} the extra one" in out
 
         out = await self.run_command(harness, "/session list")
-        assert self.session_id in out
-        assert extra.session_id in out
+        assert f"  {self.session_id} " in out
+        assert f"  {extra.session_id} the extra one" in out
 
     async def test_rm_other_and_missing(self):
         victim = Session(f"victim_{time.time_ns()}", portable=True)
@@ -275,6 +277,38 @@ class TestSessionCommands(unittest.IsolatedAsyncioTestCase):
         assert new_id != self.session_id
         assert session_exists(new_id, True)
         assert "started new session" in out
+
+    async def test_new_rebinds_and_keeps_old(self):
+        harness = self.make_harness()
+        self.session.add_message(
+            TEST_MODEL, AGENT_PHASE, Message(role=Role.USER, content="hi")
+        )
+        harness.history.extend(self.session.get_history(AGENT_PHASE))
+
+        out = await self.run_command(harness, "/new")
+        new_id = harness.session.session_id
+        assert new_id != self.session_id
+        assert "started new session" in out
+        assert harness.history == []
+        assert session_exists(self.session_id, True)
+        assert [
+            m.content for m in self.session.get_history(AGENT_PHASE)
+        ] == ["hi"]
+
+    async def test_name_set_and_display(self):
+        harness = self.make_harness()
+        out = await self.run_command(harness, "/session name")
+        assert "name: " in out
+
+        out = await self.run_command(harness, "/session name my chat")
+        assert self.session.name == "my chat"
+        assert "name set to my chat" in out
+
+        out = await self.run_command(harness, "/session name")
+        assert "name: my chat" in out
+
+        out = await self.run_command(harness, "/session list")
+        assert f"  {self.session_id} my chat" in out
 
     async def test_switch_loads_history(self):
         other = Session(f"other_{time.time_ns()}", portable=True)
@@ -324,7 +358,7 @@ class TestSessionCommands(unittest.IsolatedAsyncioTestCase):
         out = await self.run_command(harness, "/session switch")
         assert "usage: /session switch {id}" in out
         out = await self.run_command(harness, "/session bogus")
-        assert "usage: /session [list|rm {id}|switch {id}]" in out
+        assert "usage: /session [list|name [str]|rm {id}|switch {id}]" in out
 
         orphan = self.make_harness(session=None)
         out = await self.run_command(orphan, "/session")
@@ -383,7 +417,7 @@ class TestWorkerIdleGuard(unittest.IsolatedAsyncioTestCase):
         other = Session(f"other_{time.time_ns()}", portable=True)
         harness._processing = True
 
-        for cmd in ("/clear", "/new", "/rollback"):
+        for cmd in ("/clear", "/new", "/rollback", "/session name foo"):
             out = await self.run_command(harness, cmd)
             assert BUSY_REFUSAL in out
             assert [m.content for m in harness.history] == ["seed"]
@@ -421,3 +455,7 @@ class TestWorkerIdleGuard(unittest.IsolatedAsyncioTestCase):
         assert BUSY_REFUSAL not in out
         assert "Session history cleared" in out
         assert harness.history == []
+
+
+if __name__ == "__main__":
+    unittest.main()

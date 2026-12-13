@@ -11,7 +11,8 @@ from hola.session.exceptions import (
 from hola.session.session import Session
 from hola.session.storage import (
     initialize, session_exists,
-    list_sessions as storage_list_sessions,
+    list_sessions,
+    list_sessions_with_names,
     delete_session as storage_delete_session,
 )
 
@@ -56,14 +57,6 @@ def get_session(session_id: str, portable: bool = False) -> Session:
         raise SessionNotFoundError(f"Session '{session_id}' not found")
 
     return Session(session_id, portable=portable)
-
-
-def list_sessions(portable: bool = False) -> list[str]:
-    """List all existing session IDs in the specified mode. Returns
-        sessions from portable mode (`CWD/.hola`) or non-portable mode
-        (system config).
-    """
-    return storage_list_sessions(portable)
 
 
 def delete_session(session_id: str, portable: bool = False) -> None:
