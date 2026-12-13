@@ -67,7 +67,7 @@ async def read(
     if not path_obj.is_absolute():
         path_obj = Path(session.cwd) / path_obj
 
-    if not session.get_file_permission(path_obj).read:
+    if not (await session.get_file_permission(path_obj, 4)).read:
         raise PermissionDeniedError(f"Read permission denied: {path_obj}")
 
     validate_offset_limit(offset, limit)
@@ -118,12 +118,12 @@ async def write(path: str, content: str, session: SessionProtocol) -> None:
     if not path_obj.is_absolute():
         path_obj = Path(session.cwd) / path_obj
 
-    if not session.get_file_permission(path_obj.parent).write:
+    if not (await session.get_file_permission(path_obj.parent, 2)).write:
         raise PermissionDeniedError(
             f"Write permission denied for parent: {path_obj.parent}"
         )
 
-    if not session.get_file_permission(path_obj).write:
+    if not (await session.get_file_permission(path_obj, 2)).write:
         raise PermissionDeniedError(f"Write permission denied: {path_obj}")
 
     path_obj.parent.mkdir(parents=True, exist_ok=True)
@@ -139,7 +139,7 @@ async def rm(path: str, session: SessionProtocol, r: bool = False) -> None:
     if not path_obj.exists():
         raise ToolExecutionError(f"Path not found: {path_obj}")
 
-    if not session.get_file_permission(path_obj).write:
+    if not (await session.get_file_permission(path_obj, 2)).write:
         raise PermissionDeniedError(f"Write permission denied: {path_obj}")
 
     await asyncio.to_thread(_rm, path_obj, r)
@@ -170,15 +170,15 @@ async def mv(src: str, dst: str, session: SessionProtocol) -> None:
     if not dst_obj.is_absolute():
         dst_obj = Path(session.cwd) / dst_obj
 
-    if not session.get_file_permission(src_obj).write:
+    if not (await session.get_file_permission(src_obj, 2)).write:
         raise PermissionDeniedError(f"Write permission denied: {src_obj}")
 
-    if not session.get_file_permission(dst_obj.parent).read:
+    dst_parent = await session.get_file_permission(dst_obj.parent, 6)
+    if not dst_parent.read:
         raise PermissionDeniedError(
             f"Read permission denied for parent: {dst_obj.parent}"
         )
-
-    if not session.get_file_permission(dst_obj.parent).write:
+    if not dst_parent.write:
         raise PermissionDeniedError(
             f"Write permission denied for parent: {dst_obj.parent}"
         )
@@ -199,15 +199,15 @@ async def cp(src: str, dst: str, session: SessionProtocol, r: bool = False) -> N
     if not dst_obj.is_absolute():
         dst_obj = Path(session.cwd) / dst_obj
 
-    if not session.get_file_permission(src_obj).read:
+    if not (await session.get_file_permission(src_obj, 4)).read:
         raise PermissionDeniedError(f"Read permission denied: {src_obj}")
 
-    if not session.get_file_permission(dst_obj.parent).read:
+    dst_parent = await session.get_file_permission(dst_obj.parent, 6)
+    if not dst_parent.read:
         raise PermissionDeniedError(
             f"Read permission denied for parent: {dst_obj.parent}"
         )
-
-    if not session.get_file_permission(dst_obj.parent).write:
+    if not dst_parent.write:
         raise PermissionDeniedError(
             f"Write permission denied for parent: {dst_obj.parent}"
         )
@@ -255,7 +255,7 @@ async def grep(
     if not path_obj.is_absolute():
         path_obj = Path(session.cwd) / path_obj
 
-    if not session.get_file_permission(path_obj).read:
+    if not (await session.get_file_permission(path_obj, 4)).read:
         raise PermissionDeniedError(f"Read permission denied: {path_obj}")
 
     if not path_obj.exists():
@@ -367,7 +367,7 @@ def _iter_files(
     except OSError:
         return
     for entry in entries:
-        if entry.is_file() and session.get_file_permission(entry).read:
+        if entry.is_file() and session.resolve_permission(entry).read:
             yield entry
 
 def _walk_files(dir_path: Path, session: SessionProtocol) -> Iterator[Path]:
@@ -380,7 +380,7 @@ def _walk_files(dir_path: Path, session: SessionProtocol) -> Iterator[Path]:
         except OSError:
             continue
         for entry in entries:
-            if not session.get_file_permission(entry).read:
+            if not session.resolve_permission(entry).read:
                 continue
             if entry.is_file():
                 yield entry
@@ -469,7 +469,7 @@ async def ls(
     if not path_obj.is_absolute():
         path_obj = Path(session.cwd) / path_obj
 
-    if not session.get_file_permission(path_obj).read:
+    if not (await session.get_file_permission(path_obj, 4)).read:
         raise PermissionDeniedError(f"Read permission denied: {path_obj}")
 
     if not path_obj.exists():
@@ -569,10 +569,10 @@ async def edit(
     if not path_obj.is_absolute():
         path_obj = Path(session.cwd) / path_obj
 
-    if not session.get_file_permission(path_obj).read:
+    file_perm = await session.get_file_permission(path_obj, 6)
+    if not file_perm.read:
         raise PermissionDeniedError(f"Read permission denied: {path_obj}")
-
-    if not session.get_file_permission(path_obj).write:
+    if not file_perm.write:
         raise PermissionDeniedError(f"Write permission denied: {path_obj}")
 
     await asyncio.to_thread(_edit, path_obj, old_string, new_string, count, skip)
@@ -617,10 +617,10 @@ async def append(path: str, content: str, session: SessionProtocol) -> None:
         path_obj = Path(session.cwd) / path_obj
 
     if path_obj.exists():
-        if not session.get_file_permission(path_obj).write:
+        if not (await session.get_file_permission(path_obj, 2)).write:
             raise PermissionDeniedError(f"Write permission denied: {path_obj}")
 
-    if not session.get_file_permission(path_obj.parent).write:
+    if not (await session.get_file_permission(path_obj.parent, 2)).write:
         raise PermissionDeniedError(
             f"Write permission denied for parent: {path_obj.parent}"
         )
@@ -658,7 +658,7 @@ async def find(
     if not path_obj.is_absolute():
         path_obj = Path(session.cwd) / path_obj
 
-    if not session.get_file_permission(path_obj).read:
+    if not (await session.get_file_permission(path_obj, 4)).read:
         raise PermissionDeniedError(f"Read permission denied: {path_obj}")
 
     if not path_obj.exists():
@@ -680,7 +680,7 @@ def _find_gen(
     """
     def scan(dir_path: Path, depth: int, prefix: str) -> Iterator[str]:
         for entry in sorted(dir_path.iterdir(), key=lambda x: x.name.lower()):
-            if not session.get_file_permission(entry).read:
+            if not session.resolve_permission(entry).read:
                 continue
 
             entry_type = None

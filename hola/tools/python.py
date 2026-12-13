@@ -257,7 +257,7 @@ class _RestrictedOpenFunc:
             self, file: str | os.PathLike, mode: str = 'r',
             *args: Any, **kwargs: Any
         ) -> Any:
-        perm = self.sess.get_file_permission(file)
+        perm = self.sess.resolve_permission(file)
 
         required_read = 'r' in mode or '+' in mode
         required_write = 'w' in mode or 'a' in mode or '+' in mode or 'x' in mode

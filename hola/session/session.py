@@ -2,6 +2,7 @@
 Session class for Hola session management.
 """
 
+from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -29,10 +30,13 @@ from hola.session.fsm import (
     WorkflowEvent,
 )
 from hola.types import Message as OMessage, Role
+import logging
 import packify
 import os
 import fnmatch
 
+
+logger = logging.getLogger(__name__)
 
 MAX_TASK_DESCRIPTION_LENGTH = 200
 
@@ -84,9 +88,9 @@ class Session:
     dbsession: DBSession = field(default=None)
     sequence: int = field(default=0)
     state: FSM | None = field(default=None)
-    permissions_hook: Callable[[str, int, int], tuple[bool, list[str]]] | None = (
-        field(default=None)
-    )
+    permissions_hook: Callable[
+        [str, int, int], Awaitable[tuple[bool, list[str]]]
+    ] | None = field(default=None)
     task_sequences: dict[str, int] = field(default_factory=dict)
 
     @property
@@ -549,126 +553,71 @@ class Session:
         delete_session(self.session_id, self.portable)
         self.dbsession = None
 
-    def get_file_permission(self, path: Path | str) -> Permission:
-        """Get effective permission for a path. Checks exact matches and
-            glob patterns, applies inheritance, uses defaults, calls
-            permission hook if access would be denied.
+    def resolve_permission(self, path: Path | str) -> Permission:
+        """Resolve the permission granted to a path without prompting.
+            Checks exact matches, glob patterns (most specific first),
+            and parent inheritance, falling back to defaults: full
+            access in the session temp dir, read-only in the cwd, and
+            nothing elsewhere.
         """
         path_obj = Path(path).absolute()
         path_str = str(path_obj)
-        perms = self.dbsession.permissions
-        files = perms.get('files', {})
-        temp_dir = _get_config(self.portable).path(
-            f"sessions/{self.session_id}/temp"
+        files = self.dbsession.permissions.get('files', {})
+
+        if path_str in files:
+            return files[path_str]
+
+        sorted_patterns = sorted(
+            files.items(), key=lambda x: (-len(x[0]), x[0])
         )
-        temp_pattern = str(temp_dir / "**")
+        for pattern, perm in sorted_patterns:
+            if _match_path_with_glob(path_str, pattern):
+                return perm
 
-        def check_permission(requested_bit: int) -> tuple[bool, list[str]]:
-            """Check if requested permission is granted. Returns
-                (allowed, denial_reasons).
-            """
-            # Check exact matches first
-            if path_str in files:
-                perm = files[path_str]
-                if (perm.value & requested_bit) != 0:
-                    return (True, [])
-                else:
-                    reasons = [
-                        f"Path {path_str} does not have {requested_bit} "
-                        "permission"
-                    ]
-                    return (False, reasons)
-
-            # Check glob patterns (more specific patterns first, first match wins)
-            sorted_patterns = sorted(
-                files.items(),
-                key=lambda x: (-len(x[0]), x[0])
-            )
+        check_path = path_obj.parent
+        while check_path != check_path.parent:
+            check_str = str(check_path)
+            if check_str in files:
+                return files[check_str]
             for pattern, perm in sorted_patterns:
-                if _match_path_with_glob(path_str, pattern):
-                    if (perm.value & requested_bit) != 0:
-                        return (True, [])
-                    else:
-                        reasons = [
-                            f"Pattern {pattern} denies {requested_bit} "
-                            "permission"
-                        ]
-                        return (False, reasons)
+                if _match_path_with_glob(check_str, pattern):
+                    return perm
+            check_path = check_path.parent
 
-            # Check inheritance (parent directories)
-            check_path = path_obj.parent
-            while check_path != check_path.parent:
-                check_str = str(check_path)
-                if check_str in files:
-                    perm = files[check_str]
-                    if (perm.value & requested_bit) != 0:
-                        return (True, [])
-                    else:
-                        reasons = [
-                            f"Parent {check_str} denies "
-                            f"{requested_bit} permission"
-                        ]
-                        return (False, reasons)
-                sorted_patterns = sorted(
-                    files.items(),
-                    key=lambda x: (-len(x[0]), x[0])
-                )
-                for pattern, perm in sorted_patterns:
-                    if _match_path_with_glob(check_str, pattern):
-                        if (perm.value & requested_bit) != 0:
-                            return (True, [])
-                        else:
-                            reasons = [
-                                f"Pattern {pattern} on parent denies "
-                                f"{requested_bit} permission"
-                            ]
-                            return (False, reasons)
-                check_path = check_path.parent
+        temp_dir_str = str(_get_config(self.portable).path(
+            f"sessions/{self.session_id}/temp"
+        ))
+        if path_str.startswith(temp_dir_str):
+            return Permission(7)
+        if self.dbsession.cwd and path_str.startswith(self.dbsession.cwd):
+            return Permission(4)
+        return Permission(0)
 
-            # Apply default permissions
-            temp_dir_str = str(temp_dir)
-            if path_str.startswith(temp_dir_str):
-                if (7 & requested_bit) != 0:
-                    return (True, [])
-                else:
-                    reasons = [
-                        f"Default temp permissions deny {requested_bit}"
-                    ]
-                    return (False, reasons)
-            elif self.dbsession.cwd and path_str.startswith(
-                    self.dbsession.cwd
-                ):
-                if (4 & requested_bit) != 0:
-                    return (True, [])
-                else:
-                    reasons = [
-                        f"Default CWD permissions deny {requested_bit}"
-                    ]
-                    return (False, reasons)
-            else:
-                reasons = [f"No permissions granted for {path_str}"]
-                return (False, reasons)
-
-        # Check all permission bits and build Permission object
-        read_allowed, _ = check_permission(4)
-        write_allowed, _ = check_permission(2)
-        execute_allowed, _ = check_permission(1)
-
-        if read_allowed or write_allowed or execute_allowed:
-            return Permission.from_bits(read_allowed, write_allowed, execute_allowed)
-
-        # Call permission hook if access is denied
+    async def get_file_permission(
+            self, path: Path | str, requested: int = 7
+        ) -> Permission:
+        """Get effective permission for a path. Resolves the granted
+            permission statically via `resolve_permission`; if any of
+            the `requested` bits are missing, the permission hook is
+            awaited to approve them. On denial the granted permission
+            is returned and the denial reasons are logged.
+        """
+        granted = self.resolve_permission(path)
+        missing = requested & ~granted.value
+        if missing == 0:
+            return granted
         if self.permissions_hook is not None:
-            requested = 7
-            current = 0
-            allowed, denial_reasons = self.permissions_hook(
-                path_str, requested, current
+            path_str = str(Path(path).absolute())
+            allowed, denial_reasons = await self.permissions_hook(
+                path_str, requested, granted.value
             )
             if allowed:
-                return Permission(7)
-
-        # Default: no permissions
-        return Permission(0)
+                return Permission(granted.value | requested)
+            logger.warning(
+                "Permission denied for %s (missing bits %d): %s",
+                path_str, missing, "; ".join(denial_reasons),
+            )
+        return granted
 
     def set_permission(self, path: str, permission: Permission) -> None:
         """Add or update permission for a path pattern."""
@@ -691,7 +640,9 @@ class Session:
 
     def set_permission_hook(
             self,
-            func: Callable[[str, int, int], tuple[bool, list[str]]] | None
+            func: Callable[
+                [str, int, int], Awaitable[tuple[bool, list[str]]]
+            ] | None,
         ) -> None:
         """Register or clear the permission hook."""
         self.permissions_hook = func
@@ -701,7 +652,11 @@ class Session:
         """Get all file permissions as a simple dict format."""
         perms = self.dbsession.permissions.get('files', {})
         return {
-            path: {'read': bool(perm.value & 4), 'write': bool(perm.value & 2)}
+            path: {
+                'read': bool(perm.value & 4),
+                'write': bool(perm.value & 2),
+                'execute': bool(perm.value & 1),
+            }
             for path, perm in perms.items()
         }
 

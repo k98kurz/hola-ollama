@@ -3,7 +3,7 @@ Core types for LLM client interactions.
 """
 
 from __future__ import annotations
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Protocol, runtime_checkable
@@ -202,8 +202,34 @@ class SessionProtocol(Protocol):
         """
         ...
 
-    def get_file_permission(self, path: Path | str) -> Permission:
-        """Get effective permission for a path."""
+    def resolve_permission(self, path: Path | str) -> Permission:
+        """Resolve the permission granted to a path without prompting."""
+        ...
+
+    async def get_file_permission(
+            self, path: Path | str, requested: int = 7
+        ) -> Permission:
+        """Get effective permission for a path. Prompts via the
+            permission hook for any of the `requested` bits that are
+            not already granted.
+        """
+        ...
+
+    def set_permission(self, path: str, permission: Permission) -> None:
+        """Add or update the permission for a path pattern."""
+        ...
+
+    def remove_permission(self, path: str) -> None:
+        """Remove the permission entry for a path pattern."""
+        ...
+
+    def set_permission_hook(
+            self,
+            func: Callable[
+                [str, int, int], Awaitable[tuple[bool, list[str]]]
+            ] | None,
+        ) -> None:
+        """Register or clear the permission hook."""
         ...
 
     def set_token_baseline(self, phase: str, tokens: int) -> None:

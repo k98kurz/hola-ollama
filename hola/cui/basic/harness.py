@@ -5,11 +5,13 @@ from .response_fsm import ResponseFSM, ResponseEvent, ResponseState
 from collections.abc import AsyncGenerator
 from dataclasses import fields
 from logging import getLevelName
+from pathlib import Path
 from typing import Awaitable, Callable
 from hola.client import BaseClient
 from hola.errors import type_assert, value_assert
 from hola.helpers import render_tool_result
 from hola.logger import get_log_level, log_method_calls, set_log_level
+from hola.permissions import Permission
 from hola.prompts.adapters import (
     tool_enabled_chat_adapter, xml_workaround_chat_adapter
 )
@@ -47,6 +49,33 @@ async def confirm_create_session(session_id: str) -> bool:
     return answer.strip().lower() not in ("n", "no")
 
 
+def _parse_mode(mode: str) -> int | None:
+    """Parse an `rwx` letter combination or a single octal digit into
+        a permission value. Returns `None` when invalid.
+    """
+    if mode.isdigit() and 0 <= int(mode) <= 7:
+        return int(mode)
+    value = 0
+    for char in mode:
+        if char == "r":
+            value |= 4
+        elif char == "w":
+            value |= 2
+        elif char == "x":
+            value |= 1
+        else:
+            return None
+    return value
+
+
+def _resolve_target(path: str, cwd: str) -> Path:
+    """Resolve a path argument against `cwd` when it is relative."""
+    path_obj = Path(path)
+    if not path_obj.is_absolute():
+        path_obj = Path(cwd) / path_obj
+    return path_obj
+
+
 def _param_schema_type(v: dict) -> str:
     if 'type' in v:
         return v['type']
@@ -81,6 +110,7 @@ class ChatHarness:
         self.history: list[Message] = []
         self.queue: asyncio.Queue[Message] = asyncio.Queue()
         self._worker_task: asyncio.Task | None = None
+        self._bg_tasks: set[asyncio.Task] = set()
         self.system = system
         self.show_thinking = show_thinking
         tools = tools or []
@@ -95,7 +125,11 @@ class ChatHarness:
         self.max_tool_calls = max_tool_calls
         self.session = session
         self.phase = phase
+        self._pending_approval: tuple[
+            str, int, int, asyncio.Future
+        ] | None = None
         if self.session is not None:
+            self.session.set_permission_hook(self._permission_hook)
             self.history.extend(self.session.get_history(self.phase))
         self.use_xml = use_xml
         self.verbose = False
@@ -134,10 +168,110 @@ class ChatHarness:
         def quit(_: str):
             return True
 
-        @self.slash("cancel", "cancel the current request cycle")
-        async def cancel(_: str):
-            self._worker_task.cancel()
-            self._worker_task = asyncio.create_task(self._worker())
+        @self.slash(
+            "cancel", "cancel the agent turn, background tool calls, "
+            "or both: /cancel [all|turn|tool]"
+        )
+        async def cancel(text: str):
+            parts = text.split()
+            scope = parts[1] if len(parts) > 1 else "all"
+            if len(parts) > 2 or scope not in ("all", "turn", "tool"):
+                await self.console.write_line(
+                    "usage: /cancel [all|turn|tool]"
+                )
+                return
+            if scope in ("all", "turn"):
+                self._worker_task.cancel()
+                self._worker_task = asyncio.create_task(self._worker())
+            if scope in ("all", "tool"):
+                for task in self._bg_tasks:
+                    task.cancel()
+            if scope == "all":
+                self.resolve_pending_approval("deny")
+                self._pending_approval = None
+
+        @self.slash("allow", "approve a pending permission request")
+        async def allow(text: str):
+            parts = text.split()
+            if len(parts) > 2 or (len(parts) == 2 and parts[1] != "once"):
+                await self.console.write_line("usage: /allow [once]")
+                return
+            decision = "allow_once" if len(parts) == 2 else "allow"
+            if not self.resolve_pending_approval(decision):
+                await self.console.write_line(
+                    "no pending permission request"
+                )
+
+        @self.slash("deny", "deny a pending permission request")
+        async def deny(text: str):
+            if len(text.split()) > 1:
+                await self.console.write_line("usage: /deny")
+                return
+            if not self.resolve_pending_approval("deny"):
+                await self.console.write_line(
+                    "no pending permission request"
+                )
+
+        @self.slash(
+            "perm", "manage file permissions: /perm "
+            "[list|grant <path> <mode>|rm <path>]"
+        )
+        async def perm(text: str):
+            """Manages session file permissions. Path arguments may
+                contain spaces, but runs of whitespace are collapsed
+                and quotes are kept literally.
+            """
+            if self.session is None:
+                await self.console.write_line("no session configured")
+                return
+            parts = text.split()
+            sub = parts[1] if len(parts) > 1 else "list"
+            if sub == "list":
+                perms = self.session.file_permissions
+                if not perms:
+                    await self.console.write_line(
+                        "no permissions configured"
+                    )
+                for path, modes in perms.items():
+                    mode = "".join(
+                        letter for letter, key in (
+                            ("r", "read"), ("w", "write"), ("x", "execute")
+                        ) if modes[key]
+                    )
+                    await self.console.write_line(f"  {mode or '-'} {path}")
+                await self.console.write_line(
+                    "defaults: temp rwx, cwd r, elsewhere none"
+                )
+                return
+            if sub == "grant":
+                if len(parts) < 4:
+                    await self.console.write_line(
+                        "usage: /perm grant <path> <mode>"
+                    )
+                    return
+                value = _parse_mode(parts[-1])
+                if value is None:
+                    await self.console.write_line(
+                        "invalid mode: use rwx letters or 0-7"
+                    )
+                    return
+                path_str = " ".join(parts[2:-1])
+                target = _resolve_target(path_str, self.session.cwd)
+                self.session.set_permission(str(target), Permission(value))
+                await self.console.write_line(f"granted {value} on {target}")
+                return
+            if sub == "rm":
+                if len(parts) < 3:
+                    await self.console.write_line("usage: /perm rm <path>")
+                    return
+                path_str = " ".join(parts[2:])
+                target = _resolve_target(path_str, self.session.cwd)
+                self.session.remove_permission(str(target))
+                await self.console.write_line(f"removed {target}")
+                return
+            await self.console.write_line(
+                "usage: /perm [list|grant <path> <mode>|rm <path>]"
+            )
 
         @self.slash(
             "settings", "show settings with `/settings [key]` or `/settings`"
@@ -250,15 +384,21 @@ class ChatHarness:
                             arguments[k] = v
                         else:
                             arguments[f"arg{len(arguments)}"] = p
-                try:
-                    tool = ToolCallFunction(name, arguments)
-                    tc = ToolCall(tool)
-                    result = await execute_tool_call(
-                        tc, self.session, {t.name for t in self.tools}
+                async def run_tool():
+                    try:
+                        tc = ToolCall(ToolCallFunction(name, arguments))
+                        result = await execute_tool_call(
+                            tc, self.session, {t.name for t in self.tools}
+                        )
+                    except Exception as e:
+                        result = e
+                    await self.console.write_line(
+                        render_tool_result(result)
                     )
-                except Exception as e:
-                    result = e
-                await self.console.write_line(f"{render_tool_result(result)}")
+
+                task = asyncio.create_task(run_tool())
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._bg_tasks.discard)
                 return
 
             lines = []
@@ -501,6 +641,50 @@ class ChatHarness:
         await self.console.write_line("")
         return res
 
+    def resolve_pending_approval(self, decision: str) -> bool:
+        """Resolve a pending approval future with `decision`.
+            Returns False when no request is pending.
+        """
+        if self._pending_approval is None:
+            return False
+        future = self._pending_approval[-1]
+        if not future.done():
+            future.set_result(decision)
+        return True
+
+    async def _permission_hook(
+            self, path: str, requested: int, current: int
+        ) -> tuple[bool, list[str]]:
+        """Ask the user to approve missing permission bits. Writes a
+            prompt, then waits for `/allow`, `/allow once`, or `/deny`.
+            A plain approval persists the new bits on the session.
+        """
+        if self._pending_approval is not None:
+            return (False, ["another permission request is pending"])
+        missing = requested & ~current
+        future: asyncio.Future = asyncio.get_running_loop().create_future()
+        request = (path, requested, current, future)
+        self._pending_approval = request
+        try:
+            modes = "".join(
+                letter for letter, bit in (("r", 4), ("w", 2), ("x", 1))
+                if missing & bit
+            )
+            await self.console.write_line(
+                f"Permission request: {modes} on {path} "
+                f"(/allow | /allow once | /deny)"
+            )
+            decision = await future
+        finally:
+            if self._pending_approval is request:
+                self._pending_approval = None
+        if decision == "allow":
+            self.session.set_permission(path, Permission(current | requested))
+            return (True, [])
+        if decision == "deny":
+            return (False, ["user denied"])
+        return (True, [])
+
     def _register_response_hooks(self) -> None:
         """Register transition hooks on the response FSM for tag and
             prefix side effects.
@@ -560,6 +744,9 @@ class ChatHarness:
             it, and reprint the conversation.
         """
         self.session = session
+        session.set_permission_hook(self._permission_hook)
+        self.resolve_pending_approval("deny")
+        self._pending_approval = None
         self.history = session.get_history(self.phase)
         await self.reprint()
 
@@ -595,10 +782,13 @@ class ChatHarness:
                     await self.submit(line)
         finally:
             self._worker_task.cancel()
+            for task in self._bg_tasks:
+                task.cancel()
 
             with contextlib.suppress(asyncio.CancelledError):
                 await self._worker_task
 
+            await asyncio.gather(*self._bg_tasks, return_exceptions=True)
             self._worker_task = None
 
     async def _handle_block_request(self) -> bool | None:

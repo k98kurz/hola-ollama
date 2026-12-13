@@ -7,9 +7,15 @@ from pathlib import Path
 from hola.session import Session, get_session
 from hola.session.storage import initialize
 from hola.permissions import Permission
+import asyncio
 import os
 import shutil
 import unittest
+
+
+def get_perm(session, path, requested=7):
+    """Run the async `get_file_permission` synchronously."""
+    return asyncio.run(session.get_file_permission(path, requested))
 
 
 class TestSessionPermissionSetup(unittest.TestCase):
@@ -96,31 +102,31 @@ class TestGetFilePermission(TestSessionPermissionSetup):
         """Test exact path matches and default permissions."""
         path = "/tmp/test.txt"
         self.session.set_permission(path, Permission(4))
-        perm = self.session.get_file_permission(path)
+        perm = get_perm(self.session, path)
         assert perm.value == 4, perm.value
 
         path2 = "/tmp/test2.txt"
         self.session.set_permission(path2, Permission(7))
-        perm2 = self.session.get_file_permission(path2)
+        perm2 = get_perm(self.session, path2)
         assert perm2.value == 7, perm2.value
 
         path3 = "/tmp/test3.txt"
         self.session.set_permission(path3, Permission(2))
-        perm3 = self.session.get_file_permission(path3)
+        perm3 = get_perm(self.session, path3)
         assert perm3.value == 2, perm3.value
 
-        perm_default = self.session.get_file_permission("/unconfigured/path.txt")
+        perm_default = get_perm(self.session, "/unconfigured/path.txt")
         assert perm_default.value == 0, perm_default.value
 
         temp_dir = Path.cwd() / ".hola" / "sessions" / "perm_test" / "temp"
         temp_file = temp_dir / "test.txt"
-        perm_temp = self.session.get_file_permission(str(temp_file))
+        perm_temp = get_perm(self.session, str(temp_file))
         assert perm_temp.value == 7, perm_temp.value
 
-        perm_cwd = self.session.get_file_permission(os.getcwd())
+        perm_cwd = get_perm(self.session, os.getcwd())
         assert perm_cwd.value == 4, perm_cwd.value
 
-        perm_external = self.session.get_file_permission("/external/path/file.txt")
+        perm_external = get_perm(self.session, "/external/path/file.txt")
         assert perm_external.value == 0, perm_external.value
 
     def test_glob_patterns(self):
@@ -128,10 +134,10 @@ class TestGetFilePermission(TestSessionPermissionSetup):
         pattern = "/tmp/**/*.txt"
         self.session.set_permission(pattern, Permission(7))
 
-        perm_match = self.session.get_file_permission("/tmp/subdir/file.txt")
+        perm_match = get_perm(self.session, "/tmp/subdir/file.txt")
         assert perm_match.value == 7, perm_match.value
 
-        perm_nomatch = self.session.get_file_permission("/tmp/subdir/file.md")
+        perm_nomatch = get_perm(self.session, "/tmp/subdir/file.md")
         assert perm_nomatch.value == 0, perm_nomatch.value
 
         pattern1 = "/tmp/**/*.txt"
@@ -139,15 +145,15 @@ class TestGetFilePermission(TestSessionPermissionSetup):
         self.session.set_permission(pattern1, Permission(4))
         self.session.set_permission(pattern2, Permission(2))
 
-        perm_specific = self.session.get_file_permission("/tmp/file.txt")
+        perm_specific = get_perm(self.session, "/tmp/file.txt")
         assert perm_specific.value == 4, perm_specific.value
 
         self.session.set_permission("/var/test.*", Permission(6))
-        perm_wildcard = self.session.get_file_permission("/var/test.txt")
+        perm_wildcard = get_perm(self.session, "/var/test.txt")
         assert perm_wildcard.value == 6, perm_wildcard.value
 
         self.session.set_permission("/var/file?.txt", Permission(5))
-        perm_question = self.session.get_file_permission("/var/file1.txt")
+        perm_question = get_perm(self.session, "/var/file1.txt")
         assert perm_question.value == 5, perm_question.value
 
         exact_path = "/var/exact.txt"
@@ -155,26 +161,49 @@ class TestGetFilePermission(TestSessionPermissionSetup):
         self.session.set_permission(glob_pattern, Permission(4))
         self.session.set_permission(exact_path, Permission(7))
 
-        perm_exact = self.session.get_file_permission(exact_path)
+        perm_exact = get_perm(self.session, exact_path)
         assert perm_exact.value == 7, perm_exact.value
 
     def test_permission_inheritance(self):
         """Test permission inheritance from parent directories."""
         parent = "/tmp/test_dir"
         self.session.set_permission(parent, Permission(6))
-        perm = self.session.get_file_permission("/tmp/test_dir/file.txt")
+        perm = get_perm(self.session, "/tmp/test_dir/file.txt")
         assert perm.value == 6, perm.value
 
         grandparent = "/tmp"
         self.session.set_permission(grandparent, Permission(7))
         self.session.set_permission(parent, Permission(4))
 
-        perm_closest = self.session.get_file_permission("/tmp/test_dir/file.txt")
+        perm_closest = get_perm(self.session, "/tmp/test_dir/file.txt")
         assert perm_closest.value == 4, perm_closest.value
 
         self.session.set_permission("/tmp/**", Permission(6))
-        perm_glob = self.session.get_file_permission("/tmp/subdir/file.txt")
+        perm_glob = get_perm(self.session, "/tmp/subdir/file.txt")
         assert perm_glob.value == 6, perm_glob.value
+
+    def test_resolve_permission_is_static(self):
+        """resolve_permission applies defaults and never calls the
+            hook.
+        """
+        called = []
+
+        async def hook(path, requested, current):
+            called.append(path)
+            return (True, [])
+
+        self.session.set_permission_hook(hook)
+
+        temp_file = (
+            Path.cwd() / ".hola" / "sessions" / "perm_test" / "temp" / "a.txt"
+        )
+        assert self.session.resolve_permission(str(temp_file)).value == 7
+        assert self.session.resolve_permission(os.getcwd()).value == 4
+        assert self.session.resolve_permission("/elsewhere/x").value == 0
+
+        self.session.set_permission("/elsewhere/x", Permission(5))
+        assert self.session.resolve_permission("/elsewhere/x").value == 5
+        assert called == [], called
 
 
 class TestPermissionManagement(TestSessionPermissionSetup):
@@ -183,24 +212,24 @@ class TestPermissionManagement(TestSessionPermissionSetup):
         """Test setting, updating, and removing permissions."""
         path = "/tmp/test.txt"
         self.session.set_permission(path, Permission(7))
-        perm = self.session.get_file_permission(path)
+        perm = get_perm(self.session, path)
         assert perm.value == 7, perm.value
 
         self.session.set_permission(path, Permission(4))
-        perm2 = self.session.get_file_permission(path)
+        perm2 = get_perm(self.session, path)
         assert perm2.value == 4, perm2.value
 
         self.session.remove_permission(path)
-        perm3 = self.session.get_file_permission(path)
+        perm3 = get_perm(self.session, path)
         assert perm3.value == 0, perm3.value
 
         pattern = "/tmp/**/*.py"
         self.session.set_permission(pattern, Permission(5))
-        perm_glob = self.session.get_file_permission("/tmp/test/script.py")
+        perm_glob = get_perm(self.session, "/tmp/test/script.py")
         assert perm_glob.value == 5, perm_glob.value
 
         self.session.remove_permission(pattern)
-        perm_glob2 = self.session.get_file_permission("/tmp/test/script.py")
+        perm_glob2 = get_perm(self.session, "/tmp/test/script.py")
         assert perm_glob2.value == 0, perm_glob2.value
 
         paths = ["/tmp/file1.txt", "/tmp/file2.txt", "/tmp/file3.txt"]
@@ -208,7 +237,7 @@ class TestPermissionManagement(TestSessionPermissionSetup):
             self.session.set_permission(path, Permission(i))
 
         for i, path in enumerate(paths):
-            perm_multi = self.session.get_file_permission(path)
+            perm_multi = get_perm(self.session, path)
             assert perm_multi.value == i, perm_multi.value
 
     def test_permissions_persist_across_sessions(self):
@@ -218,7 +247,7 @@ class TestPermissionManagement(TestSessionPermissionSetup):
 
         session2 = get_session("perm_test", portable=True)
 
-        perm = session2.get_file_permission(path)
+        perm = get_perm(session2, path)
         assert perm.value == 6, perm.value
 
         modules = ["math", "json", "re"]
@@ -238,33 +267,33 @@ class TestPermissionFeatures(TestSessionPermissionSetup):
         """Test permission hook allows/denies access with correct params."""
         hook_called = []
 
-        def hook_func(path, requested, current):
+        async def hook_func(path, requested, current):
             hook_called.append(True)
             return (True, [])
 
         self.session.set_permission_hook(hook_func)
-        perm_allow = self.session.get_file_permission("/external/file.txt")
+        perm_allow = get_perm(self.session, "/external/file.txt")
 
         assert len(hook_called) > 0, hook_called
         assert perm_allow.value == 7, perm_allow.value
 
-        def hook_deny(path, requested, current):
+        async def hook_deny(path, requested, current):
             return (False, ["Hook denied access"])
 
         self.session.set_permission_hook(hook_deny)
-        perm_deny = self.session.get_file_permission("/external/file2.txt")
+        perm_deny = get_perm(self.session, "/external/file2.txt")
 
         assert perm_deny.value == 0, perm_deny.value
 
         captured_params = []
 
-        def hook_params(path, requested, current):
+        async def hook_params(path, requested, current):
             captured_params.append((path, requested, current))
             return (False, [])
 
         self.session.set_permission_hook(hook_params)
         test_path = "/external/test.txt"
-        self.session.get_file_permission(test_path)
+        get_perm(self.session, test_path)
 
         assert len(captured_params) == 1, captured_params
         path, requested, current = captured_params[0]
@@ -274,13 +303,13 @@ class TestPermissionFeatures(TestSessionPermissionSetup):
 
         hook_not_called = []
 
-        def hook_check(path, requested, current):
+        async def hook_check(path, requested, current):
             hook_not_called.append(True)
             return (True, [])
 
         self.session.set_permission_hook(hook_check)
         self.session.set_permission("/tmp/test.txt", Permission(7))
-        perm_skip = self.session.get_file_permission("/tmp/test.txt")
+        perm_skip = get_perm(self.session, "/tmp/test.txt")
 
         assert len(hook_not_called) == 0, hook_not_called
         assert perm_skip.value == 7, perm_skip.value
@@ -288,6 +317,38 @@ class TestPermissionFeatures(TestSessionPermissionSetup):
         assert self.session.permissions_hook is not None
         self.session.set_permission_hook(None)
         assert self.session.permissions_hook is None
+
+    def test_hook_partial_request(self):
+        """Hook receives the actual requested bits; approval only adds
+            those bits to the granted permission.
+        """
+        captured = []
+
+        async def hook(path, requested, current):
+            captured.append((path, requested, current))
+            return (True, [])
+
+        self.session.set_permission_hook(hook)
+        path = "/tmp/partial.txt"
+        self.session.set_permission(path, Permission(4))
+
+        perm = get_perm(self.session, path, 2)
+        assert captured == [(path, 2, 4)], captured
+        assert perm.value == 6, perm.value
+
+        captured.clear()
+        perm2 = get_perm(self.session, path, 4)
+        assert captured == [], captured
+        assert perm2.value == 4, perm2.value
+
+    def test_file_permissions_includes_execute(self):
+        """file_permissions exposes the execute bit."""
+        self.session.set_permission("/tmp/exec.txt", Permission(5))
+        perms = self.session.file_permissions
+        entry = perms["/tmp/exec.txt"]
+        assert entry["read"] is True, entry
+        assert entry["write"] is False, entry
+        assert entry["execute"] is True, entry
 
     def test_allowed_modules(self):
         """Test setting, retrieving, and persisting allowed modules."""

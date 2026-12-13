@@ -24,6 +24,10 @@
   - Synchronous tools now execute on worker threads via the dispatcher, so
     they no longer block the event loop and concurrent tool calls can run
     in parallel.
+  - Permission system now uses async `Session.get_file_permission()` with
+    `requested` parameter for interactive approval via permission hook
+  - Added `Session.resolve_permission()` for permission resolution without prompting
+  - Permission hook signature now requires `Awaitable[tuple[bool, list[str]]]` return type
   - The `read` tool now paginates via character-based `offset`/`limit`
     (default 40000) and skips binary files.
   - The `grep` tool streams files line-by-line (skipping binary files),
