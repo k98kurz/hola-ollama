@@ -30,7 +30,7 @@ source venv/bin/activate  # REQUIRED before ALL Python commands
 - NO MOCKS. We want to prove that things actually work, not that we can pretend that
   they work. I'm sick of stupid mocks obscuring broken code.
 - Use the temp/ directory in the project for temporary files.
-- When testing ollama anything, use granite4.1:3b as the model.
+- When testing ollama anything, use granite4.1:3b or qwen3.5:2b as the model.
 - For the Build agent: use a todo list to track your work for anything non-trivial
   - If you see only `todowrite` and not `todoread`, immediately halt and report
 - If you encounter anything requiring a major change in plans, stop and discuss
@@ -39,8 +39,9 @@ source venv/bin/activate  # REQUIRED before ALL Python commands
 - Do NOT use pytest. This project uses unittest EXCLUSIVELY.
 - NEVER use `git add`, `git checkout`, `git restore`, etc. The management of the
   repository is left to humans.
-- Use bare assert statements where possible in tests, not `self.assertX`
+- Use `assert` statements where possible in tests, not `self.assertX`
   - Exception: use `with self.assertRaises(SomeErrorClass) as e:` when testing errors
+  - Pass context for debugging, e.g. `assert "text" in some_str, some_str`
 - Do NOT worry about backwards compatibility. This project is an early alpha. Just
   make the changes.
 - Do NOT waste time calling bash or python just to print out summaries.

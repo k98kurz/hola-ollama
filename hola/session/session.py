@@ -629,14 +629,18 @@ class Session:
         self.dbsession.permissions = perms
         self.dbsession.save()
 
-    def remove_permission(self, path: str) -> None:
-        """Remove permission entry for a path pattern."""
+    def remove_permission(self, path: str) -> bool:
+        """Remove permission entry for a path pattern. Returns True
+            when an entry was actually deleted, False otherwise.
+        """
         normalized_path = str(Path(path).absolute())
         perms = self.dbsession.permissions
         if 'files' in perms and normalized_path in perms['files']:
             del perms['files'][normalized_path]
             self.dbsession.permissions = perms
             self.dbsession.save()
+            return True
+        return False
 
     def set_permission_hook(
             self,

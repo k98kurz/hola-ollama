@@ -113,6 +113,68 @@ class TestPermCommand(HarnessPermissionTest):
         ))
         assert self.session.resolve_permission(path).value == 0
 
+    def test_perm_grant_strips_surrounding_quotes(self):
+        """A quoted path is stored without the quote characters."""
+        path = "/tmp/harness perm quoted.txt"
+        asyncio.run(self.harness.handle_slash_command(
+            f'/perm grant "{path}" rw'
+        ))
+        assert self.session.resolve_permission(path).value == 6
+
+    def test_perm_grant_missing_mode_shows_usage(self):
+        """A grant with no mode token prints usage and stores
+            nothing.
+        """
+        asyncio.run(self.harness.handle_slash_command(
+            "/perm grant /tmp/harness_no_mode.txt "
+        ))
+        out = self.output.getvalue()
+        assert "usage: /perm grant" in out, out
+        value = self.session.resolve_permission(
+            "/tmp/harness_no_mode.txt"
+        ).value
+        assert value == 0, value
+
+    def test_perm_grant_tolerates_extra_spaces(self):
+        """Irregular spacing between tokens does not corrupt paths
+            or modes.
+        """
+        asyncio.run(self.harness.handle_slash_command(
+            "/perm   grant   /tmp/harness_spaced.txt   rw"
+        ))
+        value = self.session.resolve_permission(
+            "/tmp/harness_spaced.txt"
+        ).value
+        assert value == 6, value
+
+    def test_perm_rm_quoted_path_with_spaces(self):
+        """An unquoted grant is removed by a quoted rm, including a
+            quoted absolute path.
+        """
+        path = "/tmp/harness perm quoted rm.txt"
+        asyncio.run(self.harness.handle_slash_command(
+            f"/perm grant {path} rw"
+        ))
+        assert self.session.resolve_permission(path).value == 6
+        asyncio.run(self.harness.handle_slash_command(
+            f'/perm rm "{path}"'
+        ))
+        assert self.session.resolve_permission(path).value == 0
+
+    def test_perm_rm_missing_reports_no_entry(self):
+        """Removing an ungranted path prints a notice and leaves
+            existing entries untouched.
+        """
+        granted = "/tmp/harness perm keep.txt"
+        asyncio.run(self.harness.handle_slash_command(
+            f"/perm grant {granted} rw"
+        ))
+        asyncio.run(self.harness.handle_slash_command(
+            "/perm rm /tmp/harness perm missing.txt"
+        ))
+        assert "no permission entry for" in self.output.getvalue()
+        assert self.session.resolve_permission(granted).value == 6
+
     def test_perm_list_shows_entries_and_defaults(self):
         """`/perm list` prints stored modes and the defaults hint."""
         asyncio.run(self.harness.handle_slash_command(

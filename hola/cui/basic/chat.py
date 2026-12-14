@@ -6,18 +6,18 @@ API keys, tool selection, and a thinking-mode toggle.
 
 from . import ChatHarness, Console
 from .ainput import CYAN, RESET
-from .harness import confirm_create_session
+from .harness import confirm_create_session, resolve_target
 from hola.client import BaseClient, ClientConfig
 from hola.logger import get_logger, set_log_level
 from hola.ollama import OllamaClient
-from hola.session import Session, session_exists
+from hola.permissions import Permission
+from hola.session import Session, create_session, session_exists
 from hola.tools.types import ToolDefinition
 
 
 DEFAULT_HOST = "http://localhost:11434"
 DEFAULT_MODEL = "gemma4"
 DEFAULT_PROMPT = f"{CYAN}you>{RESET} "
-DEFAULT_SESSION = "hola-cli"
 
 
 async def run_chat(
@@ -26,18 +26,31 @@ async def run_chat(
         tools: list[ToolDefinition] | None = None,
         use_ollama: bool = False, use_xml: bool = False,
         global_config: bool = False, log_level: str | None = None,
-        session_id: str = DEFAULT_SESSION,
+        session_id: str | None = None,
+        permissions: list[tuple[str, Permission]] | None = None,
     ) -> None:
-    """Run the chat harness until input ends."""
+    """Run the chat harness until input ends. A new session is
+        created when `session_id` is `None`.
+    """
     portable = not global_config
     get_logger(portable=portable)
     if log_level:
         set_log_level(log_level)
 
-    if not session_exists(session_id, portable):
-        if not await confirm_create_session(session_id):
-            print(f"Session '{session_id}' not found; aborting.")
-            return
+    if session_id is None:
+        session = create_session(portable=portable)
+    else:
+        if not session_exists(session_id, portable):
+            if not await confirm_create_session(session_id):
+                print(f"Session '{session_id}' not found; aborting.")
+                return
+        session = Session(session_id, portable)
+    print(f"session: {session.session_id}")
+    if permissions:
+        for path, permission in permissions:
+            target = resolve_target(path, session.cwd)
+            session.set_permission(str(target), permission)
+            print(f"granted {permission.value} on {target}")
 
     config = ClientConfig(
         base_url=host, timeout=300.0, api_key=api_key,
@@ -46,7 +59,7 @@ async def run_chat(
     console = Console(DEFAULT_PROMPT)
     harness = ChatHarness(
         client, model, console, system, show_thinking, max_tool_calls=999,
-        tools=tools, session=Session(session_id, portable),
+        tools=tools, session=session,
         use_xml=use_xml,
     )
     try:

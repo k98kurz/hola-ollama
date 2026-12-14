@@ -49,11 +49,13 @@ async def confirm_create_session(session_id: str) -> bool:
     return answer.strip().lower() not in ("n", "no")
 
 
-def _parse_mode(mode: str) -> int | None:
+def parse_mode(mode: str) -> int | None:
     """Parse an `rwx` letter combination or a single octal digit into
         a permission value. Returns `None` when invalid.
     """
-    if mode.isdigit() and 0 <= int(mode) <= 7:
+    if not mode:
+        return None
+    if len(mode) == 1 and mode in "01234567":
         return int(mode)
     value = 0
     for char in mode:
@@ -68,12 +70,21 @@ def _parse_mode(mode: str) -> int | None:
     return value
 
 
-def _resolve_target(path: str, cwd: str) -> Path:
+def resolve_target(path: str, cwd: str) -> Path:
     """Resolve a path argument against `cwd` when it is relative."""
     path_obj = Path(path)
     if not path_obj.is_absolute():
         path_obj = Path(cwd) / path_obj
     return path_obj
+
+
+def strip_quotes(path: str) -> str:
+    """Remove one matched pair of surrounding quotes, if present.
+        Unbalanced or interior quotes are left alone.
+    """
+    if len(path) >= 2 and path[0] == path[-1] and path[0] in ('"', "'"):
+        return path[1:-1]
+    return path
 
 
 def _param_schema_type(v: dict) -> str:
@@ -217,15 +228,17 @@ class ChatHarness:
             "[list|grant <path> <mode>|rm <path>]"
         )
         async def perm(text: str):
-            """Manages session file permissions. Path arguments may
-                contain spaces, but runs of whitespace are collapsed
-                and quotes are kept literally.
+            """Manages session file permissions. Paths may contain
+                spaces verbatim; one matched pair of surrounding
+                quotes is stripped. The mode must be the last
+                space-separated token.
             """
             if self.session is None:
                 await self.console.write_line("no session configured")
                 return
-            parts = text.split()
+            parts = text.split(maxsplit=2)
             sub = parts[1] if len(parts) > 1 else "list"
+            rest = parts[2].strip() if len(parts) > 2 else ""
             if sub == "list":
                 perms = self.session.file_permissions
                 if not perms:
@@ -244,30 +257,35 @@ class ChatHarness:
                 )
                 return
             if sub == "grant":
-                if len(parts) < 4:
+                head, sep, mode = rest.rpartition(' ')
+                path_str = strip_quotes(head.strip())
+                if not sep or not path_str:
                     await self.console.write_line(
                         "usage: /perm grant <path> <mode>"
                     )
                     return
-                value = _parse_mode(parts[-1])
+                value = parse_mode(mode)
                 if value is None:
                     await self.console.write_line(
                         "invalid mode: use rwx letters or 0-7"
                     )
                     return
-                path_str = " ".join(parts[2:-1])
-                target = _resolve_target(path_str, self.session.cwd)
+                target = resolve_target(path_str, self.session.cwd)
                 self.session.set_permission(str(target), Permission(value))
                 await self.console.write_line(f"granted {value} on {target}")
                 return
             if sub == "rm":
-                if len(parts) < 3:
+                path_str = strip_quotes(rest)
+                if not path_str:
                     await self.console.write_line("usage: /perm rm <path>")
                     return
-                path_str = " ".join(parts[2:])
-                target = _resolve_target(path_str, self.session.cwd)
-                self.session.remove_permission(str(target))
-                await self.console.write_line(f"removed {target}")
+                target = resolve_target(path_str, self.session.cwd)
+                if self.session.remove_permission(str(target)):
+                    await self.console.write_line(f"removed {target}")
+                else:
+                    await self.console.write_line(
+                        f"no permission entry for {target}"
+                    )
                 return
             await self.console.write_line(
                 "usage: /perm [list|grant <path> <mode>|rm <path>]"
@@ -432,7 +450,7 @@ class ChatHarness:
 
         @self.slash(
             "session", "manage sessions: /session "
-            "[list|name [str]|rm {id}|switch {id}]"
+            "[list|name {str}|rm {id}|switch {id}]"
         )
         async def session(text: str):
             if self.session is None:

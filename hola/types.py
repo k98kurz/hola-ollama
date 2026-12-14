@@ -219,8 +219,10 @@ class SessionProtocol(Protocol):
         """Add or update the permission for a path pattern."""
         ...
 
-    def remove_permission(self, path: str) -> None:
-        """Remove the permission entry for a path pattern."""
+    def remove_permission(self, path: str) -> bool:
+        """Remove the permission entry for a path pattern. Returns
+            True when an entry was actually deleted.
+        """
         ...
 
     def set_permission_hook(

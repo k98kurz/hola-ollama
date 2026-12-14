@@ -1,8 +1,8 @@
 from pathlib import Path
 from importlib.resources import files
-from hola.cui.basic.chat import (
-    DEFAULT_HOST, DEFAULT_MODEL, DEFAULT_SESSION, run_chat
-)
+from hola.cui.basic.chat import DEFAULT_HOST, DEFAULT_MODEL, run_chat
+from hola.cui.basic.harness import parse_mode
+from hola.permissions import Permission
 from hola.tools import get_tool, list_tools
 from hola.tools.types import ToolDefinition
 import argparse
@@ -108,6 +108,36 @@ def resolve_tools_arg(tools_arg: str | None) -> list[ToolDefinition] | None:
     return tools or None
 
 
+def resolve_perms_arg(
+        perms_arg: list[str] | None
+    ) -> list[tuple[str, Permission]] | None:
+    """Resolve a list of `PATH:MODE` permission strings to (path,
+        permission) tuples. `MODE` uses `rwx` letters or a single
+        octal digit. Prints an error and returns `None` when any
+        entry is malformed.
+    """
+    if not perms_arg:
+        return None
+    permissions: list[tuple[str, Permission]] = []
+    for entry in perms_arg:
+        path, sep, mode = entry.rpartition(':')
+        if not sep or not path or not mode:
+            print(
+                f"Error: invalid permission '{entry}'. Expected "
+                "PATH:MODE, e.g. 'src:rw' or 'temp:7'"
+            )
+            return None
+        value = parse_mode(mode)
+        if value is None:
+            print(
+                f"Error: invalid mode '{mode}' in '{entry}'. Use rwx "
+                'letters or a single digit 0-7'
+            )
+            return None
+        permissions.append((path, Permission(value)))
+    return permissions
+
+
 def main() -> None:
     """Main CLI entry point."""
     parser = argparse.ArgumentParser(
@@ -174,6 +204,17 @@ def main() -> None:
         default=None,
     )
     chat_parser.add_argument(
+        '--perm',
+        metavar='PATH:MODE',
+        action='append',
+        help=(
+            "Grant a file permission at startup; repeatable. MODE is "
+            "`rwx` letters or a single digit 0-7, e.g. --perm src:rw "
+            "--perm temp:rwx"
+        ),
+        default=None,
+    )
+    chat_parser.add_argument(
         '--xml',
         action='store_true',
         help='Use XML workaround chat adapter'
@@ -194,10 +235,10 @@ def main() -> None:
         '--session',
         metavar='ID',
         help=(
-            "Session ID to use; prompts to create it if missing "
-            f"(default: {DEFAULT_SESSION})"
+            "Session ID to use; prompts to create it if missing. "
+            "A new session is created when omitted."
         ),
-        default=DEFAULT_SESSION,
+        default=None,
     )
 
     # Add subcommands
@@ -266,6 +307,9 @@ def main() -> None:
         tools = resolve_tools_arg(args.tools)
         if args.tools is not None and tools is None:
             return
+        permissions = resolve_perms_arg(args.perm)
+        if args.perm is not None and permissions is None:
+            return
         try:
             asyncio.run(
                 run_chat(
@@ -274,6 +318,7 @@ def main() -> None:
                     global_config=args.global_config,
                     log_level=args.log_level,
                     session_id=args.session,
+                    permissions=permissions,
                 )
             )
         except KeyboardInterrupt:

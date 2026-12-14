@@ -219,16 +219,17 @@ class TestPermissionManagement(TestSessionPermissionSetup):
         perm2 = get_perm(self.session, path)
         assert perm2.value == 4, perm2.value
 
-        self.session.remove_permission(path)
+        assert self.session.remove_permission(path) is True
         perm3 = get_perm(self.session, path)
         assert perm3.value == 0, perm3.value
+        assert self.session.remove_permission(path) is False
 
         pattern = "/tmp/**/*.py"
         self.session.set_permission(pattern, Permission(5))
         perm_glob = get_perm(self.session, "/tmp/test/script.py")
         assert perm_glob.value == 5, perm_glob.value
 
-        self.session.remove_permission(pattern)
+        assert self.session.remove_permission(pattern) is True
         perm_glob2 = get_perm(self.session, "/tmp/test/script.py")
         assert perm_glob2.value == 0, perm_glob2.value
 
