@@ -1,7 +1,7 @@
 from pathlib import Path
 from importlib.resources import files
 from hola.cui.basic.chat import DEFAULT_HOST, DEFAULT_MODEL, run_chat
-from hola.cui.basic.harness import parse_mode
+from hola.cui.basic.commands import parse_mode
 from hola.permissions import Permission
 from hola.tools import get_tool, list_tools
 from hola.tools.types import ToolDefinition

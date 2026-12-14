@@ -6,7 +6,7 @@ API keys, tool selection, and a thinking-mode toggle.
 
 from . import ChatHarness, Console
 from .ainput import CYAN, RESET
-from .harness import confirm_create_session, resolve_target
+from .commands import confirm_create_session, resolve_target
 from hola.client import BaseClient, ClientConfig
 from hola.logger import get_logger, set_log_level
 from hola.ollama import OllamaClient
