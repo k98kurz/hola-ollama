@@ -1,7 +1,7 @@
 from .ainput import (
     BlockRequest, Console, RED, MAGENTA, BLUE, GREEN, CYAN, RESET, YELLOW
 )
-from .commands import register_slash_commands
+from .commands import register_slash_commands, write_default_model
 from .response_fsm import ResponseFSM, ResponseEvent, ResponseState
 from collections.abc import AsyncGenerator
 from typing import Awaitable, Callable
@@ -34,18 +34,20 @@ class ChatHarness:
     def __init__(
             self, client: BaseClient, model: str, console: Console,
             system: str = "", show_thinking: bool = False,
-            tools: list[ToolDefinition] | None = None, max_tool_calls: int = 999,
-            session: SessionProtocol | None = None, use_xml: bool = False,
+            tools: list[ToolDefinition] | None = None,
+            max_tool_calls: int = 999, *,
+            session: SessionProtocol, use_xml: bool = False,
             phase: str = AGENT_PHASE,
         ) -> None:
         """Initialize the harness. An optional `system` message is
-            placed at the start of the conversation. When `session`
-            is provided, history is loaded from the database under
-            `phase` at startup and every message is persisted as it
-            is produced.
+            placed at the start of the conversation. History is
+            loaded from the `session` database under `phase` at
+            startup and every message is persisted as it is produced.
+            `model` seeds `models.DEFAULT` in the session config when
+            unset; the config is the single source of truth for the
+            active model.
         """
         self.client = client
-        self.model = model
         self.console = console
         self.history: list[Message] = []
         self.queue: asyncio.Queue[Message] = asyncio.Queue()
@@ -68,9 +70,9 @@ class ChatHarness:
         self._pending_approval: tuple[
             str, int, int, asyncio.Future
         ] | None = None
-        if self.session is not None:
-            self.session.set_permission_hook(self._permission_hook)
-            self.history.extend(self.session.get_history(self.phase))
+        write_default_model(session, model)
+        self.session.set_permission_hook(self._permission_hook)
+        self.history.extend(self.session.get_history(self.phase))
         self.use_xml = use_xml
         self.verbose = False
         self.response_fsm = ResponseFSM()
@@ -82,6 +84,17 @@ class ChatHarness:
         self.show_stats = True
         self._steer = False
         self._processing = False
+
+    @property
+    def model(self) -> str:
+        """The active model name, sourced from `models.DEFAULT` in
+            the session config.
+        """
+        model = self.session.config.get('models', {}).get('DEFAULT')
+        type_assert(
+            type(model) is str, 'models.DEFAULT missing or not a string'
+        )
+        return model
 
     def slash(self, command: str, description: str = ''):
         """Decorator for registering a slash command. Calls
@@ -213,9 +226,12 @@ class ChatHarness:
         await self.console.write_line("\n")
 
     async def rebind_session(self, session: SessionProtocol) -> None:
-        """Switch the active session, reload the phase history from
-            it, and reprint the conversation.
+        """Switch the active session, seed its default model from
+            the current one when unset, reload the phase history
+            from it, and reprint the conversation.
         """
+        model = self.model
+        write_default_model(session, model)
         self.session = session
         session.set_permission_hook(self._permission_hook)
         self.resolve_pending_approval("deny")
@@ -297,12 +313,10 @@ class ChatHarness:
         """
         self._steer = False
         self.history.append(message)
-        saved = None
-        if self.session is not None:
-            saved = self.session.add_message(
-                self.model, self.phase, message
-            )
-            message.sequence = saved.sequence
+        saved = self.session.add_message(
+            self.model, self.phase, message
+        )
+        message.sequence = saved.sequence
         stream_response = self.stream_response
 
         i = 0
@@ -340,11 +354,10 @@ class ChatHarness:
                 raise
             except Exception as error:
                 self.history.pop()
-                if saved is not None:
-                    self.session.clear_history(
-                        phase=self.phase,
-                        after_sequence=saved.sequence - 1,
-                    )
+                self.session.clear_history(
+                    phase=self.phase,
+                    after_sequence=saved.sequence - 1,
+                )
                 await self.console.write_stream(
                     f"{RED}[error] {error}{RESET}\n"
                 )
@@ -355,10 +368,9 @@ class ChatHarness:
                 break
 
             self.history.append(assistant)
-            if self.session is not None:
-                self.session.add_message(
-                    self.model, self.phase, assistant
-                )
+            self.session.add_message(
+                self.model, self.phase, assistant
+            )
 
             if not assistant.tool_calls:
                 break
@@ -385,11 +397,10 @@ class ChatHarness:
                     call_id=tc.call_id,
                 )
                 self.history.append(tool_message)
-                if self.session is not None:
-                    saved_tool = self.session.add_message(
-                        self.model, self.phase, tool_message
-                    )
-                    tool_message.sequence = saved_tool.sequence
+                saved_tool = self.session.add_message(
+                    self.model, self.phase, tool_message
+                )
+                tool_message.sequence = saved_tool.sequence
 
         self._steer = False
 
@@ -529,7 +540,11 @@ class ChatHarness:
         if self.system:
             await self.console.write_line(f"{BLUE}[system]{RESET} {self.system}\n")
         for m in self.history:
-            if m.role is Role.SYSTEM:
+            if m.is_compaction:
+                await self.console.write_line(
+                    f"{MAGENTA}[compaction]{RESET} {m.content}\n"
+                )
+            elif m.role is Role.SYSTEM:
                 await self.console.write_line(f"{BLUE}[system]{RESET} {m.content}\n")
             elif m.role is Role.USER:
                 await self.console.write_line(f"{CYAN}[user]{RESET} {m.content}\n")

@@ -172,7 +172,10 @@ def main() -> None:
     )
     chat_parser.add_argument(
         '--model',
-        help=f"Model name to request (default: {DEFAULT_MODEL})",
+        help=(
+            "Model name to request (new sessions default to "
+            f"{DEFAULT_MODEL}; resuming keeps the stored model)"
+        ),
         default=None,
     )
     chat_parser.add_argument(
@@ -240,6 +243,16 @@ def main() -> None:
         ),
         default=None,
     )
+    chat_parser.add_argument(
+        '--max-context',
+        type=int,
+        metavar='TOKENS',
+        help=(
+            "Max context tokens for the session's context limits; "
+            "written to the session config, new or existing."
+        ),
+        default=None,
+    )
 
     # Add subcommands
     subparsers.add_parser(
@@ -302,7 +315,6 @@ def main() -> None:
         codex_skill_command()
     elif args.command == 'chat':
         host = args.host if args.host is not None else DEFAULT_HOST
-        model = args.model if args.model is not None else DEFAULT_MODEL
         show_thinking = not args.no_thinking
         tools = resolve_tools_arg(args.tools)
         if args.tools is not None and tools is None:
@@ -310,15 +322,20 @@ def main() -> None:
         permissions = resolve_perms_arg(args.perm)
         if args.perm is not None and permissions is None:
             return
+        if args.max_context is not None and args.max_context <= 0:
+            print("Error: --max-context must be a positive number")
+            return
         try:
             asyncio.run(
                 run_chat(
-                    host, model, args.system, args.api_key, show_thinking, tools,
+                    host, args.model, args.system, args.api_key,
+                    show_thinking, tools,
                     use_ollama=args.ollama, use_xml=args.xml,
                     global_config=args.global_config,
                     log_level=args.log_level,
                     session_id=args.session,
                     permissions=permissions,
+                    max_context=args.max_context,
                 )
             )
         except KeyboardInterrupt:

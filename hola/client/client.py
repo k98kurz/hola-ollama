@@ -2,8 +2,9 @@
 Common HTTP client base for LLM inference endpoints.
 """
 
+from __future__ import annotations
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from typing import Self, TypeVar
+from typing import TypeVar
 from hola.client.config import ClientConfig
 from hola.client.exceptions import (
     ClientConnectionError,
@@ -291,7 +292,7 @@ class BaseClient:
         """Cleanup httpx client."""
         await self._client.aclose()
 
-    async def __aenter__(self) -> Self:
+    async def __aenter__(self) -> BaseClient:
         """Async context manager entry."""
         return self
 

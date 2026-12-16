@@ -6,8 +6,8 @@ and the active session ID is printed at startup.
 
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
-from hola.cui.basic import ainput
-from hola.cui.basic.chat import run_chat
+from hola.cui.basic import AGENT_PHASE, ainput
+from hola.cui.basic.chat import DEFAULT_MODEL, run_chat
 from hola.session import Session, list_sessions, session_exists
 from hola.session.storage import initialize
 import asyncio
@@ -57,11 +57,20 @@ class TestRunChatSessions(unittest.IsolatedAsyncioTestCase):
         if hola_dir.exists():
             shutil.rmtree(hola_dir)
 
-    async def call_chat(self, data: bytes = b"", **kwargs):
+    async def call_chat(
+            self, data: bytes = b"", model: str | None = "test-model",
+            **kwargs
+        ):
         with fake_stdin(data), redirect_stdout(self.out):
             await asyncio.wait_for(
-                run_chat(DEAD_URL, "test-model", **kwargs), 10
+                run_chat(DEAD_URL, model, **kwargs), 10
             )
+
+    def check_default_model(self, session_id, expected):
+        actual = Session(session_id, portable=True).config.get(
+            'models', {}
+        ).get('DEFAULT')
+        assert actual == expected, (session_id, actual)
 
     async def test_omitted_id_creates_new_session(self):
         await self.call_chat()
@@ -71,6 +80,7 @@ class TestRunChatSessions(unittest.IsolatedAsyncioTestCase):
         assert sid.startswith("20"), sid
         out = self.out.getvalue()
         assert f"session: {sid}" in out, out
+        self.check_default_model(sid, 'test-model')
 
     async def test_existing_id_is_reused(self):
         Session("chat_test_reuse", portable=True)
@@ -79,18 +89,72 @@ class TestRunChatSessions(unittest.IsolatedAsyncioTestCase):
         assert sessions == ["chat_test_reuse"], sessions
         out = self.out.getvalue()
         assert "session: chat_test_reuse" in out, out
+        self.check_default_model("chat_test_reuse", 'test-model')
+
+    async def test_resume_keeps_existing_model(self):
+        Session("chat_test_keep", portable=True).config = {
+            'models': {'DEFAULT': 'saved-model'},
+        }
+        await self.call_chat(session_id="chat_test_keep", model=None)
+        self.check_default_model("chat_test_keep", 'saved-model')
+
+    async def test_resume_without_model_seeds_default(self):
+        Session("chat_test_seed", portable=True)
+        await self.call_chat(session_id="chat_test_seed", model=None)
+        self.check_default_model("chat_test_seed", DEFAULT_MODEL)
+
+    async def test_resume_explicit_model_overwrites(self):
+        Session("chat_test_overwrite", portable=True).config = {
+            'models': {'DEFAULT': 'old-model'},
+        }
+        await self.call_chat(
+            session_id="chat_test_overwrite", model="new-model"
+        )
+        self.check_default_model("chat_test_overwrite", 'new-model')
 
     async def test_missing_id_confirmed_creates(self):
         await self.call_chat(b"Y\n", session_id="chat_test_missing")
         assert session_exists("chat_test_missing", True)
         out = self.out.getvalue()
         assert "session: chat_test_missing" in out, out
+        self.check_default_model("chat_test_missing", 'test-model')
 
     async def test_missing_id_denied_aborts(self):
         await self.call_chat(b"n\n", session_id="chat_test_missing")
         assert not session_exists("chat_test_missing", True)
         out = self.out.getvalue()
         assert "aborting" in out, out
+
+    async def test_max_context_written_to_new_session(self):
+        await self.call_chat(max_context=8192)
+        sessions = list_sessions(True)
+        assert len(sessions) == 1, sessions
+        config = Session(sessions[0], portable=True).config
+        assert config.get('max_context') == {AGENT_PHASE: 8192}, config
+
+    async def test_max_context_written_when_confirming_missing(self):
+        await self.call_chat(
+            b"Y\n", session_id="chat_test_maxctx2", max_context=2048
+        )
+        config = Session("chat_test_maxctx2", portable=True).config
+        assert config.get('max_context') == {AGENT_PHASE: 2048}, config
+
+    async def test_max_context_merged_into_existing_session(self):
+        Session("chat_test_maxctx", portable=True).config = {
+            'max_context': {'AGENT': 100, 'OTHER': 55},
+        }
+        await self.call_chat(
+            session_id="chat_test_maxctx", max_context=8192
+        )
+        config = Session("chat_test_maxctx", portable=True).config
+        assert config.get('max_context') == {
+            'AGENT': 8192, 'OTHER': 55,
+        }, config
+
+    async def test_max_context_must_be_positive(self):
+        with self.assertRaises(ValueError) as e:
+            await self.call_chat(max_context=-1)
+        assert "positive" in str(e.exception), str(e.exception)
 
 
 if __name__ == "__main__":

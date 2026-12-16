@@ -198,8 +198,68 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
             with suppress(asyncio.CancelledError):
                 await worker
 
+    async def test_compact_command(self):
+        self.session.config = {
+            'models': {'DEFAULT': TEST_MODEL},
+            'context_compaction_target': {AGENT_PHASE: 1},
+        }
+        harness = self.make_harness()
+        await self.run_turns(harness, ["hello"])
 
-_USE_DEFAULT = object()
+        ainput.stdout = io.StringIO()
+        await harness.handle_slash_command("/compact")
+        out = ainput.stdout.getvalue()
+        assert "History compacted:" in out, out
+        assert "content" in out, out
+
+        full = self.session.get_history(
+            AGENT_PHASE, only_since_last_compaction=False
+        )
+        assert full[0].content == "hello", full
+        assert full[1].is_compaction, full
+        assert full[1].model == TEST_MODEL, full[1].model
+        assert full[0].compacted_by == full[1].id, full[0]
+        # The assistant reply is inside the target and stays unmarked.
+        assert full[2].compacted_by is None, full[2]
+        recent = self.session.get_history(AGENT_PHASE)
+        assert [m.content for m in harness.history] == [
+            m.content for m in recent
+        ]
+        assert [m.is_compaction for m in recent] == [True, False], recent
+
+        ainput.stdout = io.StringIO()
+        await harness.handle_slash_command("/compact")
+        out = ainput.stdout.getvalue()
+        assert "nothing new to compact" in out, out
+
+    async def test_compact_command_with_context(self):
+        self.session.config = {
+            'models': {'DEFAULT': TEST_MODEL},
+            'context_compaction_target': {AGENT_PHASE: 1},
+        }
+        harness = self.make_harness()
+        await self.run_turns(harness, ["hello"])
+
+        ainput.stdout = io.StringIO()
+        await harness.handle_slash_command("/compact we work on xyz")
+        out = ainput.stdout.getvalue()
+        assert "History compacted:" in out, out
+        assert self.session.get_history(AGENT_PHASE)[0].is_compaction
+
+    async def test_compact_command_nothing_to_compact(self):
+        self.session.config = {
+            'models': {'DEFAULT': TEST_MODEL},
+            'context_compaction_target': {AGENT_PHASE: 100000},
+        }
+        harness = self.make_harness()
+        await self.run_turns(harness, ["hello"])
+
+        ainput.stdout = io.StringIO()
+        await harness.handle_slash_command("/compact")
+        out = ainput.stdout.getvalue()
+        assert "nothing to compact" in out, out
+        history = self.session.get_history(AGENT_PHASE)
+        assert [m.is_compaction for m in history] == [False, False], history
 
 
 class TestSessionCommands(unittest.IsolatedAsyncioTestCase):
@@ -226,13 +286,12 @@ class TestSessionCommands(unittest.IsolatedAsyncioTestCase):
         if hola_dir.exists():
             shutil.rmtree(hola_dir)
 
-    def make_harness(self, session=_USE_DEFAULT):
-        sess = self.session if session is _USE_DEFAULT else session
+    def make_harness(self):
         console = Console("you> ")
         return ChatHarness(
             self.client, TEST_MODEL, console,
             system=NO_TOOLS_CONTROL, show_thinking=False,
-            tools=[], session=sess,
+            tools=[], session=self.session,
         )
 
     async def run_command(self, harness, text):
@@ -294,6 +353,7 @@ class TestSessionCommands(unittest.IsolatedAsyncioTestCase):
         assert [
             m.content for m in self.session.get_history(AGENT_PHASE)
         ] == ["hi"]
+        assert harness.model == TEST_MODEL
 
     async def test_name_set_and_display(self):
         harness = self.make_harness()
@@ -323,6 +383,7 @@ class TestSessionCommands(unittest.IsolatedAsyncioTestCase):
         assert harness.session.session_id == other.session_id
         assert [m.content for m in harness.history] == ["hi"]
         assert f"switched to session {other.session_id}" in out
+        assert harness.model == TEST_MODEL
 
         out = await self.run_command(
             harness, f"/session switch {other.session_id}"
@@ -338,6 +399,7 @@ class TestSessionCommands(unittest.IsolatedAsyncioTestCase):
             await harness.handle_slash_command("/session switch brand_new")
             assert session_exists("brand_new", True)
             assert harness.session.session_id == "brand_new"
+            assert harness.model == TEST_MODEL
 
             sys.stdin = io.StringIO("n\n")
             await harness.handle_slash_command("/session switch refused")
@@ -360,9 +422,51 @@ class TestSessionCommands(unittest.IsolatedAsyncioTestCase):
         out = await self.run_command(harness, "/session bogus")
         assert "usage: /session [list|name [str]|rm {id}|switch {id}]" in out
 
-        orphan = self.make_harness(session=None)
-        out = await self.run_command(orphan, "/session")
-        assert "no session configured" in out
+    async def test_config_show_defaults(self):
+        harness = self.make_harness()
+        out = await self.run_command(harness, "/config")
+        assert f"phase: {AGENT_PHASE}" in out, out
+        assert "max_context: 4096 (default)" in out, out
+        assert "threshold: 2867.2" in out, out
+        assert "target: 2048" in out, out
+        assert "context: 0 tokens" in out, out
+
+    async def test_config_set_knobs(self):
+        harness = self.make_harness()
+        out = await self.run_command(harness, "/config context max 8192")
+        assert self.session.config['max_context'][AGENT_PHASE] == 8192
+        assert "max_context: 8192" in out, out
+        assert "threshold: 5734.4" in out, out
+
+        out = await self.run_command(
+            harness, "/config context threshold 500"
+        )
+        assert self.session.config['context_threshold'] == 500
+        assert "threshold: 500" in out, out
+
+        out = await self.run_command(harness, "/config context target 100")
+        targets = self.session.config['context_compaction_target']
+        assert targets[AGENT_PHASE] == 100
+        assert "target: 100" in out, out
+
+    async def test_config_validation(self):
+        harness = self.make_harness()
+        out = await self.run_command(harness, "/config bogus")
+        assert "unknown config group" in out, out
+        out = await self.run_command(harness, "/config context max")
+        assert "usage: /config context" in out, out
+        out = await self.run_command(harness, "/config context max abc")
+        assert "tokens must be a number" in out, out
+        out = await self.run_command(harness, "/config context max -5")
+        assert "tokens must be positive" in out, out
+
+    async def test_config_max_carried_to_new_session(self):
+        harness = self.make_harness()
+        await self.run_command(harness, "/config context max 8192")
+        out = await self.run_command(harness, "/new")
+        assert "started new session" in out, out
+        max_context = harness.session.config.get('max_context', {})
+        assert max_context.get(AGENT_PHASE) == 8192, max_context
 
 
 class TestWorkerIdleGuard(unittest.IsolatedAsyncioTestCase):
@@ -417,10 +521,12 @@ class TestWorkerIdleGuard(unittest.IsolatedAsyncioTestCase):
         other = Session(f"other_{time.time_ns()}", portable=True)
         harness._processing = True
 
-        for cmd in ("/clear", "/new", "/rollback", "/session name foo"):
+        for cmd in ("/clear", "/new", "/rollback", "/session name foo",
+                    "/config context max 8192"):
             out = await self.run_command(harness, cmd)
             assert BUSY_REFUSAL in out
             assert [m.content for m in harness.history] == ["seed"]
+        assert 'max_context' not in self.session.config, self.session.config
 
         out = await self.run_command(
             harness, f"/session rm {victim.session_id}"

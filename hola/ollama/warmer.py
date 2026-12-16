@@ -2,7 +2,7 @@
 Model warmer for keeping models loaded in memory.
 """
 
-from typing import Self
+from __future__ import annotations
 from hola.ollama.client import OllamaClient
 from hola.ollama.config import WarmerConfig
 from hola.types import ChatRequest, GenerationOptions, Message, Role
@@ -174,7 +174,7 @@ class ModelWarmer:
         """Run the background loop in a thread."""
         asyncio.run(self._background_ping_loop())
 
-    async def __aenter__(self) -> Self:
+    async def __aenter__(self) -> ModelWarmer:
         """Async context manager entry."""
         self.start()
         return self

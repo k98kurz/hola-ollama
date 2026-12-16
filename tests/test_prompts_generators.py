@@ -129,6 +129,7 @@ class TestPromptGenerators(unittest.TestCase):
     def test_compaction_prompt(self):
         result = generate_compaction_prompt(request="build a website")
         assert "build a website" in result, result
+        assert "<context>" in result, result
         assert "<current_task>" not in result, result
         assert "compaction agent" in result, result
 
@@ -137,11 +138,13 @@ class TestPromptGenerators(unittest.TestCase):
         )
         assert "current task" in result, result
         assert "<current_task>" in result, result
-        assert result.index("</original_request>") < \
+        assert result.index("</context>") < \
             result.index("<current_task>"), result
 
-        with self.assertRaises(ValueError):
-            generate_compaction_prompt()
+        result = generate_compaction_prompt()
+        assert "compaction agent" in result, result
+        assert "<context>" not in result, result
+        assert "<current_task>" not in result, result
 
     # --- DONE generator ---
     def test_done_prompt(self):

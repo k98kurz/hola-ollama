@@ -2,7 +2,8 @@
   "config": {
     "models": { "DEFAULT": "granite4.1:3b" },
     "adapters": { "granite4.1:3b": "tool_enabled_chat_adapter" },
-    "context_threshold": 80
+    "context_threshold": 200,
+    "context_compaction_target": { "EXECUTING": 1 }
   },
   "messages": [
     {

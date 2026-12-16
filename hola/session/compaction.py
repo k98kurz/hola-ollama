@@ -11,6 +11,7 @@ from hola.types import (
     Adapter, ChatResponse, GenerateResponse, LLMClient, Message, Role,
     SessionProtocol, GenerateRequest,
 )
+import json
 import logging
 
 
@@ -23,6 +24,7 @@ DEFAULT_COMPACTION_RESERVE_RATIO: float = 0.25
 DEFAULT_COMPACTION_RETRIES: int = 2
 DEFAULT_COMPACTION_RETRY_DELAY: float = 5.0
 DEFAULT_COMPACTION_RETRY_DELAY_MULT: float = 2.0
+DEFAULT_COMPACTION_MODEL: str = 'default-model'
 SPLIT_BOUNDARY_WINDOW: int = 512
 DIGEST_MAX_VALUE_CHARS: int = 100
 DIGEST_MAX_TOTAL_CHARS: int = 1024
@@ -36,7 +38,7 @@ COMPACTION_FAILED_MESSAGE: str = (
 )
 
 
-def _get_threshold(session: SessionProtocol, phase: str) -> int | float:
+def get_threshold(session: SessionProtocol, phase: str) -> int | float:
     """Returns the context size threshold for a phase."""
     threshold_ratio = session.config.get(
         'context_threshold_ratio', DEFAULT_CONTEXT_THRESHOLD_RATIO
@@ -49,7 +51,7 @@ def _get_threshold(session: SessionProtocol, phase: str) -> int | float:
     )
 
 
-def _get_target(session: SessionProtocol, phase: str) -> int | float:
+def get_target(session: SessionProtocol, phase: str) -> int | float:
     """Returns the compaction target size for a phase."""
     compaction_ratio = session.config.get(
         'context_compaction_ratio', DEFAULT_COMPACTION_RATIO
@@ -67,7 +69,7 @@ def _get_target(session: SessionProtocol, phase: str) -> int | float:
 
 def check_context_threshold(session: SessionProtocol, phase: str) -> bool:
     """Check if current phase context exceeds threshold."""
-    threshold = _get_threshold(session, phase)
+    threshold = get_threshold(session, phase)
     messages = session.get_history(phase)
     context_size = calculate_context_size(messages)
     return context_size >= threshold
@@ -76,16 +78,26 @@ def check_context_threshold(session: SessionProtocol, phase: str) -> bool:
 def get_messages_to_compact(
         session: SessionProtocol, phase: str
     ) -> list[Message]:
-    """Returns a list of messages that should be compacted."""
-    target = _get_target(session, phase)
+    """Returns the messages that should be compacted: everything
+        older than the newest messages that fit within the compaction
+        target for the phase. The pool is the phase history since its
+        last compaction, including that compaction message, which may
+        be folded into the new summary. The newest message is always
+        retained, even when it alone exceeds the target.
+    """
+    target = get_target(session, phase)
     messages = session.get_history(phase)
-    messages.reverse()
-    to_compact = []
-    total = 0
-    while total < target and len(messages):
-        to_compact.append(messages.pop())
-        total += calculate_context_size([to_compact[-1]])
-    return to_compact
+    retained_total = 0
+    keep_from = len(messages)
+    for i in range(len(messages) - 1, -1, -1):
+        size = calculate_context_size([messages[i]])
+        if  (   retained_total + size > target
+                and i != len(messages) - 1
+            ):
+            break
+        retained_total += size
+        keep_from = i
+    return messages[:keep_from]
 
 
 def _format_digest_value(value: object) -> str:
@@ -239,10 +251,10 @@ def split_oversized_last_message(
     last = history[-1]
     if last.is_compaction:
         return to_compact, None
-    threshold = _get_threshold(session, phase)
+    threshold = get_threshold(session, phase)
     reserve = session.config.get('context_compaction_reserve')
     if reserve is None:
-        reserve = DEFAULT_COMPACTION_RESERVE_RATIO * _get_target(
+        reserve = DEFAULT_COMPACTION_RESERVE_RATIO * get_target(
             session, phase
         )
     reserve = min(reserve, threshold / 2)
@@ -300,16 +312,38 @@ def _resolve_compaction_content(
     return ''
 
 
+def _serialize_recent_user_messages(
+        session: SessionProtocol, phase: str
+    ) -> str | None:
+    """Serialize the five most recent user messages for a phase as a
+        JSON list of contents. Returns `None` when the phase has no
+        user messages.
+    """
+    history = session.get_history(phase)
+    contents = [
+        m.content for m in history if m.role is Role.USER
+    ][-5:]
+    if not contents:
+        return None
+    return json.dumps(contents)
+
+
 async def autocompact(
         session: SessionProtocol, client: LLMClient, phase: str,
         *, debug: bool = False, force: bool = False, **kwargs
     ) -> Message | None:
     """Compact old messages for a phase. `force` skips the threshold
         check, e.g. for compaction at a phase transition. Selection
-        covers the messages since the phase's last compaction (the
-        phase's full history on the first compaction), stopping at
-        the compaction target, an estimate based on `max_context` for
-        the phase. Already-compacted messages are never re-selected.
+        covers the messages since the phase's last compaction,
+        including the compaction message itself (the phase's full
+        history on the first compaction): the newest messages up to
+        the compaction target are retained and everything older is
+        compacted, rolling the existing compaction message into the
+        new summary. The newest message is always retained, even when
+        it alone exceeds the target.
+        When `request` is not provided in `kwargs`, the five most
+        recent user messages for the phase are serialized as a JSON
+        list and used as the compaction request context.
         When the phase's most recent message is too large to retain
         whole without keeping the context over the threshold, it is
         split: the older part is summarized along with the rest of the
@@ -326,9 +360,10 @@ async def autocompact(
     if not force and not check_context_threshold(session, phase):
         return
 
+    history = session.get_history(phase)
+    if len(history) == 1 and history[0].is_compaction:
+        return history[0]
     messages = get_messages_to_compact(session, phase)
-    if not messages:
-        return
     messages, tail_section = split_oversized_last_message(
         session, phase, messages
     )
@@ -337,9 +372,21 @@ async def autocompact(
             and messages[0].is_compaction
     ):
         return messages[0]
-    models_config = session.config.get('models')
-    model = models_config.get('COMPACTION', models_config.get('DEFAULT'))
-    type_assert(type(model) is str, 'missing model name config')
+    if not messages:
+        return
+    if not kwargs.get('request'):
+        request = _serialize_recent_user_messages(session, phase)
+        if request:
+            kwargs['request'] = request
+    models_config = session.config.get('models', {})
+    model = models_config.get('COMPACTION') or models_config.get('DEFAULT')
+    if model is None:
+        logger.warning(
+            "session config has no compaction model; using "
+            f"'{DEFAULT_COMPACTION_MODEL}' placeholder"
+        )
+        model = DEFAULT_COMPACTION_MODEL
+    type_assert(type(model) is str, 'compaction model must be a string')
     adapter_config = session.config.get('adapters', {})
     adapter_name = adapter_config.get(model, 'tool_enabled_chat_adapter')
     value_assert(

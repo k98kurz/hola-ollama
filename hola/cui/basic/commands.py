@@ -6,17 +6,19 @@ plus the small parsing helpers they rely on.
 from logging import getLevelName
 from pathlib import Path
 from typing import TYPE_CHECKING
+from hola.context import calculate_context_size
 from hola.helpers import render_tool_result
 from hola.logger import get_log_level, set_log_level
 from hola.permissions import Permission
 from hola.session import (
-    Session, create_session, delete_session,
+    DEFAULT_MAX_CONTEXT, Session, autocompact, check_context_threshold,
+    create_session, delete_session, get_target, get_threshold,
     list_sessions_with_names, session_exists
 )
 from hola.session.exceptions import SessionNotFoundError
 from hola.tools.core import execute_tool_call
 from hola.tools.types import ToolCall, ToolCallFunction
-from hola.types import Message, Role
+from hola.types import Message, Role, SessionProtocol
 import asyncio
 import json
 
@@ -76,6 +78,38 @@ def strip_quotes(path: str) -> str:
     return path
 
 
+def write_default_model(
+        session: SessionProtocol, model: str, *, overwrite: bool = False
+    ) -> str:
+    """Write `model` as `models.DEFAULT` in the session config and
+        persist it. An existing default is kept unless `overwrite`
+        is set. Returns the resulting default model name.
+    """
+    config = session.config
+    models = config.get('models', {})
+    if overwrite or not models.get('DEFAULT'):
+        models['DEFAULT'] = model
+    config['models'] = models
+    session.config = config
+    return models['DEFAULT']
+
+
+def configure_new_session(
+        session: Session, model: str,
+        max_context: dict[str, int] | None = None
+    ) -> None:
+    """Write `models.DEFAULT` into a freshly created session's config
+        so that compaction resolves the harness model, and seed
+        `max_context` when provided. Sessions loaded from the database
+        keep their existing config untouched.
+    """
+    write_default_model(session, model)
+    if max_context is not None:
+        config = session.config
+        config['max_context'] = dict(max_context)
+        session.config = config
+
+
 def _param_schema_type(v: dict) -> str:
     if 'type' in v:
         return v['type']
@@ -96,6 +130,40 @@ async def refuse_if_busy(harness: "ChatHarness") -> bool:
         return False
     await harness.console.write_line("cannot while the agent is running")
     return True
+
+
+def _carry_max_context(harness: "ChatHarness") -> dict[str, int] | None:
+    """Return the current session's `max_context` config so a
+        replacement session inherits it.
+    """
+    return harness.session.config.get('max_context') or None
+
+
+async def _show_context_config(harness: "ChatHarness") -> None:
+    """Write the effective context configuration for the harness
+        phase along with the current context size.
+    """
+    session = harness.session
+    phase = harness.phase
+    max_context = session.config.get('max_context', {}).get(phase)
+    threshold = get_threshold(session, phase)
+    target = get_target(session, phase)
+    size = calculate_context_size(session.get_history(phase))
+    if max_context is None:
+        max_line = f'max_context: {DEFAULT_MAX_CONTEXT} (default)'
+    else:
+        max_line = f'max_context: {max_context}'
+    over = ''
+    if check_context_threshold(session, phase):
+        over = ' (over threshold)'
+    for line in [
+        f'phase: {phase}',
+        max_line,
+        f'threshold: {threshold:g}',
+        f'target: {target:g}',
+        f'context: {size} tokens{over}',
+    ]:
+        await harness.console.write_line(line)
 
 
 def register_slash_commands(harness: "ChatHarness") -> None:
@@ -158,9 +226,6 @@ def register_slash_commands(harness: "ChatHarness") -> None:
             quotes is stripped. The mode must be the last
             space-separated token.
         """
-        if harness.session is None:
-            await harness.console.write_line("no session configured")
-            return
         parts = text.split(maxsplit=2)
         sub = parts[1] if len(parts) > 1 else "list"
         rest = parts[2].strip() if len(parts) > 2 else ""
@@ -290,16 +355,14 @@ def register_slash_commands(harness: "ChatHarness") -> None:
                 user_messages.append(i)
         if len(user_messages) < 2:
             harness.history.clear()
-            if harness.session is not None:
-                harness.session.clear_history(phase=harness.phase)
+            harness.session.clear_history(phase=harness.phase)
             await harness.console.write_line("roll back cleared history")
             return
         rollback_to = user_messages[-1]
-        if harness.session is not None:
-            harness.session.clear_history(
-                phase=harness.phase,
-                after_sequence=harness.history[rollback_to].sequence - 1,
-            )
+        harness.session.clear_history(
+            phase=harness.phase,
+            after_sequence=harness.history[rollback_to].sequence - 1,
+        )
         harness.history = [
             m for i, m in enumerate(harness.history)
             if i < rollback_to
@@ -358,16 +421,87 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         if await refuse_if_busy(harness):
             return
         harness.history.clear()
-        if harness.session is not None:
-            harness.session.clear_history(phase=harness.phase)
+        harness.session.clear_history(phase=harness.phase)
         await harness.console.write_line("Session history cleared")
+
+    @harness.slash(
+        "compact", "compact history into a summary: /compact [context]"
+    )
+    async def compact(text: str):
+        if await refuse_if_busy(harness):
+            return
+        await harness.console.write_line("Compacting...")
+        args = text[8:].strip()
+        kwargs = {'request': args} if args else {}
+        result = await autocompact(
+            harness.session, harness.client, harness.phase,
+            force=True, **kwargs
+        )
+        if result is None:
+            await harness.console.write_line("nothing to compact")
+            return
+        if result.is_compaction:
+            await harness.console.write_line("nothing new to compact")
+            return
+        harness.history = harness.session.get_history(harness.phase)
+        await harness.console.write_line("History compacted:")
+        await harness.console.write_line(f"{result.content}\n")
+
+    @harness.slash(
+        "config", "show or set session config: /config "
+        "[context [max|threshold|target {tokens}]]"
+    )
+    async def config(text: str):
+        if await refuse_if_busy(harness):
+            return
+        parts = text.split()
+        group = parts[1] if len(parts) > 1 else ''
+        if group and group != 'context':
+            await harness.console.write_line(
+                "unknown config group; available: context"
+            )
+            return
+        if len(parts) <= 2:
+            await _show_context_config(harness)
+            return
+        usage = "usage: /config context [max|threshold|target {tokens}]"
+        knob = parts[2]
+        if  (   len(parts) != 4
+                or knob not in ('max', 'threshold', 'target')
+            ):
+            await harness.console.write_line(usage)
+            return
+        try:
+            tokens = int(parts[3])
+        except ValueError:
+            await harness.console.write_line("tokens must be a number")
+            return
+        if tokens <= 0:
+            await harness.console.write_line("tokens must be positive")
+            return
+        config = harness.session.config
+        if knob == 'max':
+            max_context = dict(config.get('max_context', {}))
+            max_context[harness.phase] = tokens
+            config['max_context'] = max_context
+        elif knob == 'threshold':
+            config['context_threshold'] = tokens
+        else:
+            targets = dict(config.get('context_compaction_target', {}))
+            targets[harness.phase] = tokens
+            config['context_compaction_target'] = targets
+        harness.session.config = config
+        await _show_context_config(harness)
 
     @harness.slash("new", "start a new session")
     async def new(_: str):
         if await refuse_if_busy(harness):
             return
-        portable = harness.session.portable if harness.session else True
+        portable = harness.session.portable
         sess = create_session(portable=portable)
+        configure_new_session(
+            sess, harness.model, _carry_max_context(harness)
+        )
         await harness.rebind_session(sess)
         await harness.console.write_line(
             f"started new session {sess.session_id}"
@@ -378,9 +512,6 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         "[list|name {str}|rm {id}|switch {id}]"
     )
     async def session(text: str):
-        if harness.session is None:
-            await harness.console.write_line("no session configured")
-            return
         portable = harness.session.portable
         parts = text.split(maxsplit=2)
         sub = parts[1] if len(parts) > 1 else ""
@@ -429,6 +560,9 @@ def register_slash_commands(harness: "ChatHarness") -> None:
                 return
             if target == harness.session.session_id:
                 new = create_session(portable=portable)
+                configure_new_session(
+                    new, harness.model, _carry_max_context(harness)
+                )
                 await harness.rebind_session(new)
                 await harness.console.write_line(
                     f"deleted {target}; started new session "
@@ -449,10 +583,15 @@ def register_slash_commands(harness: "ChatHarness") -> None:
                     f"already on session {target}"
                 )
                 return
-            if not session_exists(target, portable):
+            existed = session_exists(target, portable)
+            if not existed:
                 if not await confirm_create_session(target):
                     return
             new = Session(target, portable=portable)
+            if not existed:
+                configure_new_session(
+                    new, harness.model, _carry_max_context(harness)
+                )
             await harness.rebind_session(new)
             await harness.console.write_line(f"switched to session {target}")
             return

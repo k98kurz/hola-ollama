@@ -2,29 +2,32 @@
 General-purpose workflow FSM for session management.
 """
 
-from enum import Enum, auto
+from enum import Enum
 from flying_state_machines import AsyncFSM, AsyncTransition
 
 
-class WorkflowState(Enum):
+class WorkflowState(str, Enum):
     """States for the workflow FSM."""
-    INIT = auto()
-    PLANNING = auto()
-    EXECUTING = auto()
-    REVIEWING_TASK = auto()
-    REVIEWING = auto()
-    DONE = auto()
+    INIT = "INIT"
+    PLANNING = "PLANNING"
+    EXECUTING = "EXECUTING"
+    REVIEWING_TASK = "REVIEWING_TASK"
+    REVIEWING = "REVIEWING"
+    DONE = "DONE"
+    AGENT = "AGENT"
 
 
-class WorkflowEvent(Enum):
+class WorkflowEvent(str, Enum):
     """Events for the workflow FSM."""
-    START = auto()
-    CONTINUE = auto()
-    EXECUTE = auto()
-    REVIEW_TASK = auto()
-    REVIEW = auto()
-    REJECT = auto()
-    ACCEPT = auto()
+    START = "START"
+    CONTINUE = "CONTINUE"
+    EXECUTE = "EXECUTE"
+    REVIEW_TASK = "REVIEW_TASK"
+    REVIEW = "REVIEW"
+    REJECT = "REJECT"
+    ACCEPT = "ACCEPT"
+    START_AGENT = "START_AGENT"
+    END = "END"
 
 
 class WorkflowFSM(AsyncFSM):
@@ -33,6 +36,17 @@ class WorkflowFSM(AsyncFSM):
     """
     initial_state = WorkflowState.INIT
     rules = set([
+        # traditional tool-turn agent
+        AsyncTransition(
+            WorkflowState.INIT, WorkflowEvent.START_AGENT, WorkflowState.AGENT
+        ),
+        AsyncTransition(
+            WorkflowState.AGENT, WorkflowEvent.CONTINUE, WorkflowState.AGENT
+        ),
+        AsyncTransition(
+            WorkflowState.AGENT, WorkflowEvent.END, WorkflowState.DONE
+        ),
+        # multi-phase workflow
         AsyncTransition(
             WorkflowState.INIT, WorkflowEvent.START, WorkflowState.PLANNING
         ),

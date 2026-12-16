@@ -21,6 +21,7 @@ from hola.session.compaction import (
     TOOL_CALLS_HEADER,
     _format_tool_calls_digest,
     _resolve_compaction_content,
+    _serialize_recent_user_messages,
 )
 from hola.session.models import Message as DBMessage
 from hola.session.storage import initialize
@@ -260,7 +261,7 @@ class TestCheckContextThreshold(SessionTestCase):
 
 class TestGetMessagesToCompact(SessionTestCase):
     """Tests for get_messages_to_compact."""
-    def test_accumulates_oldest_messages_up_to_target(self):
+    def test_compacts_older_messages_outside_target_tail(self):
         self.session.config = {'context_compaction_target': {'TEST': 1}}
         self.session.add_message(
             'm', 'TEST', Message(role=Role.USER, content='first')
@@ -272,11 +273,12 @@ class TestGetMessagesToCompact(SessionTestCase):
             'm', 'TEST', Message(role=Role.USER, content='third')
         )
         result = get_messages_to_compact(self.session, 'TEST')
-        assert len(result) == 1
-        assert result[0].content == 'first'
+        assert [m.content for m in result] == ['first', 'second'], result
 
-    def test_all_messages_returned_when_target_exceeds_total(self):
-        self.session.config = {'context_compaction_target': {'TEST': 100000}}
+    def test_nothing_selected_when_all_messages_fit_target(self):
+        self.session.config = {
+            'context_compaction_target': {'TEST': 100000}
+        }
         self.session.add_message(
             'm', 'TEST', Message(role=Role.USER, content='first')
         )
@@ -284,17 +286,24 @@ class TestGetMessagesToCompact(SessionTestCase):
             'm', 'TEST', Message(role=Role.USER, content='second')
         )
         result = get_messages_to_compact(self.session, 'TEST')
-        assert len(result) == 2
+        assert result == [], result
 
     def test_empty_history_returns_empty_list(self):
         result = get_messages_to_compact(self.session, 'TEST')
         assert result == []
 
-    def test_custom_compaction_ratio(self):
+    def test_newest_message_retained_when_alone_over_target(self):
+        self.session.config = {'context_compaction_target': {'TEST': 1}}
+        self.session.add_message(
+            'm', 'TEST', Message(role=Role.USER, content='first')
+        )
+        result = get_messages_to_compact(self.session, 'TEST')
+        assert result == [], result
+
+    def test_target_derived_from_compaction_ratio(self):
         self.session.config = {
             'context_compaction_ratio': 0.5,
             'max_context': {'TEST': 10},
-            'context_compaction_target': {'TEST': 5},
         }
         self.session.add_message(
             'm', 'TEST', Message(role=Role.USER, content='first')
@@ -306,8 +315,29 @@ class TestGetMessagesToCompact(SessionTestCase):
             'm', 'TEST', Message(role=Role.USER, content='third')
         )
         result = get_messages_to_compact(self.session, 'TEST')
-        assert len(result) == 1
-        assert result[0].content == 'first'
+        assert [m.content for m in result] == ['first'], result
+
+    def test_existing_compaction_is_part_of_the_selection(self):
+        self.session.config = {'context_compaction_target': {'TEST': 1}}
+        for content in ('first', 'second', 'third', 'fourth'):
+            self.session.add_message(
+                'm', 'TEST', Message(role=Role.USER, content=content)
+            )
+        self.session.insert_compaction(MODEL, 'TEST', 'summary', [2, 4])
+        result = get_messages_to_compact(self.session, 'TEST')
+        assert [m.content for m in result] == ['summary', 'third'], result
+
+    def test_compaction_only_selection_when_target_too_tight(self):
+        self.session.config = {'context_compaction_target': {'TEST': 1}}
+        self.session.add_message(
+            'm', 'TEST', Message(role=Role.USER, content='first')
+        )
+        self.session.insert_compaction(MODEL, 'TEST', 'summary', [2])
+        self.session.add_message(
+            'm', 'TEST', Message(role=Role.USER, content='second')
+        )
+        result = get_messages_to_compact(self.session, 'TEST')
+        assert [m.content for m in result] == ['summary'], result
 
 
 class TestSplitMessage(unittest.TestCase):
@@ -585,22 +615,22 @@ class TestSplitOversizedLastMessage(SessionTestCase):
     def test_no_split_when_other_retained_exceeds_budget(self):
         self.session.config = {
             'context_threshold': 100,
-            'context_compaction_target': {'TEST': 1},
+            'context_compaction_target': {'TEST': 100},
         }
         self.session.add_message(
-            'm', 'TEST', Message(role=Role.USER, content='hello world')
+            'm', 'TEST', Message(role=Role.USER, content='a' * 160)
         )
         self.session.add_message(
-            'm', 'TEST',
-            Message(role=Role.USER, content=self._huge_content()),
+            'm', 'TEST', Message(role=Role.USER, content='b' * 320)
         )
         self.session.add_message(
-            'm', 'TEST', Message(role=Role.USER, content='latest news')
+            'm', 'TEST', Message(role=Role.USER, content='c' * 11)
         )
         to_compact = get_messages_to_compact(self.session, 'TEST')
-        # Target 1 selects only 'hello world'; the huge middle message
-        # is retained unselected and alone keeps the budget nonpositive.
-        assert [m.content for m in to_compact] == ['hello world']
+        # Target 100 selects only the 40-token 'a' message; the 80-token
+        # 'b' message is retained unselected and alone keeps the split
+        # budget (100 - 25 reserve - 80) nonpositive.
+        assert [m.content for m in to_compact] == ['a' * 160]
         result, tail = split_oversized_last_message(
             self.session, 'TEST', to_compact
         )
@@ -673,13 +703,17 @@ class TestSplitOversizedLastMessage(SessionTestCase):
             'm', 'TEST',
             Message(role=Role.ASSISTANT, content='x', tool_calls=[tc]),
         )
+        # The single message is always retained, so the selection is
+        # empty; the split turns the oversized message into a head.
         to_compact = get_messages_to_compact(self.session, 'TEST')
+        assert to_compact == []
+        history = self.session.get_history('TEST')
         result, tail = split_oversized_last_message(
             self.session, 'TEST', to_compact
         )
         assert tail is not None
         head = result[-1]
-        assert head.sequence == to_compact[0].sequence
+        assert head.sequence == history[-1].sequence
         assert head.content == ''
         assert head.tool_calls is not None
         assert head.tool_calls[0].function.name == 'bigwrite'
@@ -702,14 +736,121 @@ class TestAutocompactAdapterResolution(unittest.TestCase):
         self.session.add_message(
             MODEL, 'TEST', Message(role=Role.USER, content='compact me')
         )
+        self.session.add_message(
+            MODEL, 'TEST', Message(role=Role.USER, content='keep me')
+        )
         self.session.config = {
             'models': {'DEFAULT': MODEL},
             'adapters': {MODEL: 'not_a_real_adapter'},
+            'context_compaction_target': {'TEST': 1},
         }
         with self.assertRaises(ValueError):
             asyncio.run(autocompact(
                 self.session, None, 'TEST', force=True, request="Test"
             ))
+
+
+class TestAutocompactDefaults(unittest.TestCase):
+    """Offline autocompact behavior when session config lacks model
+        entries and when no request is given. No Ollama calls: the
+        `None` client fails every attempt, producing the truncation
+        fallback.
+    """
+    def setUp(self):
+        initialize(True)
+        self.session = Session('defaults_test', portable=True)
+
+    def tearDown(self):
+        _clean_hola()
+
+    def _add_turns(self, count):
+        for i in range(count):
+            self.session.add_message(
+                MODEL, 'TEST', Message(role=Role.USER, content=f'msg {i}')
+            )
+            self.session.add_message(
+                MODEL, 'TEST',
+                Message(role=Role.ASSISTANT, content=f'reply {i}')
+            )
+
+    def test_missing_models_config_uses_default_model(self):
+        self.session.config = {
+            'compaction_retries': 0,
+            'context_compaction_target': {'TEST': 1},
+        }
+        self._add_turns(1)
+        with self.assertLogs('hola.session.compaction', level='WARNING'):
+            result = asyncio.run(autocompact(
+                self.session, None, 'TEST', force=True, request="Test"
+            ))
+        assert result is not None
+        assert result.model == 'default-model', result.model
+        history = self.session.get_history(
+            'TEST', only_since_last_compaction=False
+        )
+        compaction = [m for m in history if m.is_compaction]
+        assert len(compaction) == 1, history
+        assert compaction[0].model == 'default-model', compaction[0].model
+
+    def test_missing_request_derives_from_user_messages(self):
+        self.session.config = {
+            'compaction_retries': 0,
+            'context_compaction_target': {'TEST': 1},
+        }
+        self._add_turns(3)
+        with self.assertLogs('hola.session.compaction', level='WARNING'):
+            result = asyncio.run(autocompact(
+                self.session, None, 'TEST', force=True
+            ))
+        assert result is not None
+        assert COMPACTION_FAILED_MESSAGE in result.content, result.content
+
+    def test_existing_compaction_rolls_into_new_summary(self):
+        self.session.config = {
+            'compaction_retries': 0,
+            'models': {'DEFAULT': MODEL},
+            'adapters': {MODEL: 'tool_enabled_chat_adapter'},
+            'context_compaction_target': {'TEST': 1},
+        }
+        for i in range(2):
+            self.session.add_message(
+                MODEL, 'TEST', Message(role=Role.USER, content=f'msg {i}')
+            )
+        self.session.insert_compaction(MODEL, 'TEST', 'old summary', [2, 4])
+        for i in range(2, 4):
+            self.session.add_message(
+                MODEL, 'TEST', Message(role=Role.USER, content=f'msg {i}')
+            )
+        with self.assertLogs('hola.session.compaction', level='WARNING'):
+            result = asyncio.run(autocompact(
+                self.session, None, 'TEST', force=True, request="Test"
+            ))
+        assert result is not None
+        assert COMPACTION_FAILED_MESSAGE in result.content, result.content
+        history = self.session.get_history('TEST')
+        assert len(history) == 2, history
+        assert history[0].is_compaction is True, history
+        assert history[1].content == 'msg 3', history[1].content
+        all_history = self.session.get_history(
+            'TEST', only_since_last_compaction=False
+        )
+        old = [m for m in all_history if m.content == 'old summary']
+        assert len(old) == 1, all_history
+        assert old[0].compacted_by == history[0].id, old[0]
+
+    def test_serialize_recent_user_messages(self):
+        self._add_turns(7)
+        serialized = _serialize_recent_user_messages(self.session, 'TEST')
+        assert serialized is not None
+        contents = json.loads(serialized)
+        assert contents == [f'msg {i}' for i in range(2, 7)], contents
+
+    def test_serialize_recent_user_messages_empty(self):
+        for i in range(3):
+            self.session.add_message(
+                MODEL, 'TEST', Message(role=Role.ASSISTANT, content=f'r{i}')
+            )
+        assert _serialize_recent_user_messages(self.session, 'TEST') is None
 
 
 class TestAutocompactRetries(unittest.TestCase):
@@ -725,11 +866,17 @@ class TestAutocompactRetries(unittest.TestCase):
         _clean_hola()
 
     def _configure(self, **overrides):
-        config = {'models': {'DEFAULT': MODEL}}
+        config = {
+            'models': {'DEFAULT': MODEL},
+            'context_compaction_target': {'TEST': 1},
+        }
         config.update(overrides)
         self.session.config = config
         self.session.add_message(
             MODEL, 'TEST', Message(role=Role.USER, content='compact me')
+        )
+        self.session.add_message(
+            MODEL, 'TEST', Message(role=Role.USER, content='keep me')
         )
 
     def test_retries_then_falls_back(self):
@@ -818,9 +965,15 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
         assert result is None
 
     async def test_force_compacts_below_threshold(self):
-        self.session.config = {'models': {'DEFAULT': MODEL}}
+        self.session.config = {
+            'models': {'DEFAULT': MODEL},
+            'context_compaction_target': {'TEST': 1},
+        }
         self.session.add_message(
-            MODEL, 'TEST', Message(role=Role.USER, content='tiny')
+            MODEL, 'TEST', Message(role=Role.USER, content='first')
+        )
+        self.session.add_message(
+            MODEL, 'TEST', Message(role=Role.USER, content='second')
         )
         result = await autocompact(
             self.session, self.client, 'TEST', debug=True, force=True,
@@ -834,6 +987,7 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
         )
         assert history[0].is_compaction is True
         assert history[0].content == result.content
+        assert history[1].content == 'second', history[1].content
         all_history = self.session.get_history(
             'TEST', only_since_last_compaction=False
         )
@@ -862,9 +1016,12 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
             m for m in all_history
             if not m.compacted_by and not m.is_compaction
         ]
-        assert len(compacted) == 1, [m.content for m in compacted]
-        assert compacted[0].content == 'number 0', compacted[0].content
-        assert len(unmarked) == 2, [m.content for m in unmarked]
+        assert [m.content for m in compacted] == [
+            'number 0', 'number 1'
+        ], [m.content for m in compacted]
+        assert [m.content for m in unmarked] == [
+            'number 2'
+        ], [m.content for m in unmarked]
 
     async def test_force_with_empty_history_returns_none(self):
         result = await autocompact(

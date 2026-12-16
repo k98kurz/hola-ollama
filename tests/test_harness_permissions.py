@@ -185,12 +185,6 @@ class TestPermCommand(HarnessPermissionTest):
         assert "/tmp/harness_list.txt" in out
         assert "defaults: temp rwx, cwd r, elsewhere none" in out
 
-    def test_perm_requires_session(self):
-        """`/perm` refuses when the harness has no session."""
-        harness = ChatHarness(None, "test", self.console)
-        asyncio.run(harness.handle_slash_command("/perm list"))
-        assert "no session configured" in self.output.getvalue()
-
 
 class TestApprovalFlow(HarnessPermissionTest):
     """Interactive `/allow` and `/deny` resolution of requests."""

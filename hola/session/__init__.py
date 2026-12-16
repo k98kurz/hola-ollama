@@ -3,11 +3,9 @@ Hola session management system.
 """
 
 from hola.session.compaction import (
-    check_context_threshold,
-    get_messages_to_compact,
-    split_oversized_last_message,
-    compact_messages,
-    autocompact,
+    autocompact, check_context_threshold, compact_messages,
+    DEFAULT_MAX_CONTEXT, get_messages_to_compact, get_target,
+    get_threshold, split_oversized_last_message,
 )
 from hola.session.exceptions import (
     SessionAlreadyExistsError,

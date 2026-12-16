@@ -137,11 +137,7 @@ any particular task.
 If there is a current task indicated below, include relevant details for it in \
 your summary.
 
-Mention relevant memory keys, files, and important details about previous tasks.
-
-<original_request>
-$request
-</original_request>"""
+Mention relevant memory keys, files, and important details about previous tasks."""
 
 
 DONE_PROMPT_TEMPLATE = """You are the final summary agent for a workflow.
@@ -304,16 +300,24 @@ def generate_planning_remediation_prompt(**kwargs) -> str:
 
 @prompt_generator("COMPACTION")
 def generate_compaction_prompt(**kwargs) -> str:
-    """Generate prompt for compaction."""
+    """Generate prompt for compaction. `request` is optional; when
+        given it is appended as a `<context>` block.
+    """
     template = kwargs.get(
         'compaction_prompt_template',
         COMPACTION_PROMPT_TEMPLATE
     )
-    value_assert("request" in kwargs, "cannot generate prompt without request")
+    request = kwargs.get('request')
+    if  (   request
+            and "<context>" not in template
+            and "$request" not in template
+        ):
+        template += "\n\n<context>\n$request\n</context>"
     if "task" not in kwargs:
         kwargs["task"] = "N/A"
     elif "<current_task>" not in template:
         template += "\n\n<current_task>\n$task\n</current_task>"
+    kwargs.setdefault("request", "N/A")
     addendum = kwargs.get('compaction_prompt_addendum', None)
     if addendum:
         template += f'\n\n{addendum}'

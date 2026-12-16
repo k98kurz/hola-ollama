@@ -40,7 +40,7 @@ docs = [
   "autodox == 0.1.16"
 ]
 numpy = [
-  "numpy == 2.4.4"
+  "numpy == 2.2.6"
 ]
 web-md = [
   "html2text == 2025.4.15"
