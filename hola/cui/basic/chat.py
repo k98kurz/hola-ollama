@@ -38,9 +38,12 @@ async def run_chat(
         active model: when given it is written into the session's
         `models.DEFAULT` config, overwriting any stored value on
         resume; when omitted the stored model is kept, falling back
-        to `DEFAULT_MODEL`. `max_context`, when given, is written
-        into the session's context configuration, including when
-        resuming an existing session.
+        to `DEFAULT_MODEL`. `system` sets the phase system prompt:
+        when given it is written into the session's
+        `phase_instructions` config, overwriting any stored value on
+        resume; when omitted the stored prompt is kept. `max_context`,
+        when given, is written into the session's context
+        configuration, including when resuming an existing session.
     """
     value_assert(
         max_context is None or max_context > 0,

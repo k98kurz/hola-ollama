@@ -469,6 +469,82 @@ class TestSessionCommands(unittest.IsolatedAsyncioTestCase):
         assert max_context.get(AGENT_PHASE) == 8192, max_context
 
 
+class TestSystemPromptConfig(unittest.IsolatedAsyncioTestCase):
+    """The phase system prompt lives in the session config under
+        `phase_instructions`: written when supplied, read back on
+        resume, and carried into replacement sessions. No server
+        needed.
+    """
+    def setUp(self):
+        initialize(True)
+        self.session_id = f"test_sysprompt_{time.time_ns()}"
+        self.session = Session(self.session_id, portable=True)
+        dead_config = ClientConfig(base_url=DEAD_URL, retry_delay=0.0)
+        self.client = OllamaClient(config=dead_config)
+        self._real_stdout = ainput.stdout
+        ainput.stdout = io.StringIO()
+
+    async def asyncTearDown(self):
+        ainput.stdout = self._real_stdout
+        await self.client.close()
+        with suppress(SessionNotFoundError):
+            self.session.delete()
+        hola_dir = Path.cwd() / ".hola"
+        if hola_dir.exists():
+            shutil.rmtree(hola_dir)
+
+    def make_harness(self, system=None):
+        console = Console("you> ")
+        return ChatHarness(
+            self.client, TEST_MODEL, console,
+            system=system, show_thinking=False,
+            tools=[], session=self.session,
+        )
+
+    async def run_command(self, harness, text):
+        """Run a slash command, returning captured console output."""
+        ainput.stdout = io.StringIO()
+        await harness.handle_slash_command(text)
+        return ainput.stdout.getvalue()
+
+    def stored_prompt(self, session):
+        """Read the stored `phase_instructions` for the agent phase."""
+        instructions = session.config.get('phase_instructions', {})
+        return instructions.get(AGENT_PHASE)
+
+    async def test_written_on_construct_and_read_on_resume(self):
+        harness = self.make_harness(system="be nice")
+        assert self.stored_prompt(self.session) == "be nice"
+
+        resumed = self.make_harness(system=None)
+        assert resumed.system == "be nice", resumed.system
+        assert self.stored_prompt(self.session) == "be nice"
+
+    async def test_omitted_keeps_and_given_overwrites(self):
+        self.make_harness(system="first")
+        kept = self.make_harness(system=None)
+        assert kept.system == "first", kept.system
+
+        replaced = self.make_harness(system="second")
+        assert replaced.system == "second", replaced.system
+        assert self.stored_prompt(self.session) == "second"
+
+    async def test_system_command_persists(self):
+        harness = self.make_harness()
+        out = await self.run_command(harness, "/system hello world")
+        assert harness.system == "hello world", harness.system
+        assert self.stored_prompt(self.session) == "hello world"
+        assert "System prompt: hello world" in out, out
+
+    async def test_carried_into_new_session(self):
+        harness = self.make_harness(system="carry me")
+        out = await self.run_command(harness, "/new")
+        assert "started new session" in out, out
+        assert harness.session.session_id != self.session_id
+        assert harness.system == "carry me", harness.system
+        assert self.stored_prompt(harness.session) == "carry me"
+
+
 class TestWorkerIdleGuard(unittest.IsolatedAsyncioTestCase):
     """History/session-mutating slash commands are refused while the
         worker is mid-turn, and proceed when idle.

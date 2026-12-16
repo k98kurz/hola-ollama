@@ -33,15 +33,17 @@ class ChatHarness:
     """Sequential chat loop fed by an asynchronous input queue."""
     def __init__(
             self, client: BaseClient, model: str, console: Console,
-            system: str = "", show_thinking: bool = False,
+            system: str | None = None, show_thinking: bool = False,
             tools: list[ToolDefinition] | None = None,
             max_tool_calls: int = 999, *,
             session: SessionProtocol, use_xml: bool = False,
             phase: str = AGENT_PHASE,
         ) -> None:
-        """Initialize the harness. An optional `system` message is
-            placed at the start of the conversation. History is
-            loaded from the `session` database under `phase` at
+        """Initialize the harness. A `system` prompt, when given, is
+            written into the session config under
+            `phase_instructions` for `phase`, overwriting any stored
+            value; when omitted the stored prompt is kept. History
+            is loaded from the `session` database under `phase` at
             startup and every message is persisted as it is produced.
             `model` seeds `models.DEFAULT` in the session config when
             unset; the config is the single source of truth for the
@@ -53,7 +55,6 @@ class ChatHarness:
         self.queue: asyncio.Queue[Message] = asyncio.Queue()
         self._worker_task: asyncio.Task | None = None
         self._bg_tasks: set[asyncio.Task] = set()
-        self.system = system
         self.show_thinking = show_thinking
         tools = tools or []
         type_assert(isinstance(tools, list), "tools must be list[ToolDefinition]")
@@ -71,6 +72,8 @@ class ChatHarness:
             str, int, int, asyncio.Future
         ] | None = None
         write_default_model(session, model)
+        if system is not None:
+            self.system = system
         self.session.set_permission_hook(self._permission_hook)
         self.history.extend(self.session.get_history(self.phase))
         self.use_xml = use_xml
@@ -95,6 +98,24 @@ class ChatHarness:
             type(model) is str, 'models.DEFAULT missing or not a string'
         )
         return model
+
+    @property
+    def system(self) -> str:
+        """The system prompt for `phase`, sourced from
+            `phase_instructions` in the session config and defaulting
+            to the empty string. Assigning to it writes the prompt
+            back for `phase`.
+        """
+        instructions = self.session.config.get('phase_instructions', {})
+        return instructions.get(self.phase, "")
+
+    @system.setter
+    def system(self, value: str) -> None:
+        config = self.session.config
+        instructions = config.get('phase_instructions', {})
+        instructions[self.phase] = value
+        config['phase_instructions'] = instructions
+        self.session.config = config
 
     def slash(self, command: str, description: str = ''):
         """Decorator for registering a slash command. Calls
