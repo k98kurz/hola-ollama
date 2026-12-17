@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable
 from hola.context import estimate_tokens
 from hola.errors import type_assert, value_assert
-from hola.helpers import get_memory_key
+from hola.helpers import get_memory_key, render_tool_result
 from hola.permissions import Permission
 from hola.session.exceptions import (
     SessionDeleteError,
@@ -78,6 +78,21 @@ def _match_path_with_glob(path: str, pattern: str) -> bool:
 def _match_segment(segment: str, pattern: str) -> bool:
     """Match a single path segment against a pattern."""
     return fnmatch.fnmatch(segment, pattern)
+
+
+def _db_to_omessage(m: DBMessage) -> OMessage:
+    """Convert a stored database message row into an in-memory
+        `OMessage`.
+    """
+    return OMessage(
+        m.role, m.content, thinking=m.thinking,
+        tool_calls=m.details.get('tool_calls'),
+        tokens=m.tokens, estimated_tokens=m.estimated_tokens,
+        model=m.model or '', sequence=m.sequence,
+        id=m.id, is_compaction=m.is_compaction,
+        compacted_by=m.compacted_by, tool_name=m.tool_name,
+        call_id=m.call_id, details=m.details,
+    )
 
 
 @dataclass(slots=True)
@@ -161,7 +176,12 @@ class Session:
             'thinking': message.thinking,
             'is_compaction': is_compaction,
         })
-        m.details = {'tool_calls': message.tool_calls}
+        details = {}
+        if message.tool_calls:
+            details = {'tool_calls': message.tool_calls}
+        if message.details:
+            details = {**details, **message.details}
+        m.details = details
         m.estimated_tokens = estimate_tokens(m)
         m.save()
         return m
@@ -267,18 +287,7 @@ class Session:
         if last_compaction:
             results.append(last_compaction)
 
-        msgs = [
-            OMessage(
-                m.role, m.content, thinking=m.thinking,
-                tool_calls=m.details.get('tool_calls'),
-                tokens=m.tokens, estimated_tokens=m.estimated_tokens,
-                model=m.model or '', sequence=m.sequence,
-                id=m.id, is_compaction=m.is_compaction,
-                compacted_by=m.compacted_by, tool_name=m.tool_name,
-                call_id=m.call_id,
-            )
-            for m in results
-        ]
+        msgs = [_db_to_omessage(m) for m in results]
         msgs.reverse()
         return msgs
 
@@ -324,7 +333,12 @@ class Session:
                 'compacted_by': m.compacted_by,
                 'is_compaction': m.is_compaction,
             })
-            dbm.details = {'tool_calls': m.tool_calls}
+            details = {}
+            if m.tool_calls:
+                details = {'tool_calls': m.tool_calls}
+            if m.details:
+                details = {**details, **m.details}
+            dbm.details = details
             dbm.save()
         self.sequence = max(
             self.sequence, max((m.sequence for m in messages), default=0)
@@ -362,45 +376,37 @@ class Session:
         ).update({'compacted_by': compaction_id})
 
     def add_tool_output(
-            self, call_id: str, result: object, tool_name: str | None = None,
-            phase: str | None = None
-        ) -> None:
-        """Set tool output by call ID. Stored as Message with Role.TOOL.
-            Phase is optional; when omitted the output is phase-less and
-            excluded from phase-filtered history.
+            self, model: str, phase: str, call_id: str,
+            tool_name: str, result: object
+        ) -> OMessage:
+        """Store a tool result for `call_id` as a `Role.TOOL` message
+            of `phase` whose content is `render_tool_result(result)`.
+            Returns the stored message with its sequence set.
         """
-        self.sequence += 2
-        m = DBMessage({
-            'session_id': self.session_id,
-            'sequence': self.sequence,
-            'role': Role.TOOL.value,
-            'content': '',
-            'tool_name': tool_name,
-            'call_id': call_id,
-            'phase': phase,
-        })
-        m.details = {'result': result}
-        m.estimated_tokens = estimate_tokens(m)
-        m.save()
+        message = OMessage(
+            role=Role.TOOL, content=render_tool_result(result),
+            tool_name=tool_name, call_id=call_id, details={'result': result}
+        )
+        saved = self.add_message(model, phase, message)
+        message.sequence = saved.sequence
+        message.id = saved.id
+        return message
 
-    def get_tool_output(self, call_id: str) -> object | None:
-        """Get tool output by call ID."""
-        sqb = self.dbsession.messages().query().equal('call_id', call_id)
-        call = sqb.first()
-        if call:
-            return call.details.get('result')
-        return None
+    def get_tool_output(self, call_id: str) -> OMessage | None:
+        """Get the stored tool message for `call_id`, or `None`."""
+        m = self.dbsession.messages().query().equal(
+            'call_id', call_id
+        ).first()
+        return _db_to_omessage(m) if m else None
 
-    def list_tool_outputs(self) -> dict[str, object]:
-        """List all tool outputs."""
-        outputs = {}
-        sqb = self.dbsession.messages().query().equal('role', Role.TOOL.value)
-        for m in sqb.get():
-            call_id = m.call_id
-            result = m.details.get('result')
-            outputs[call_id] = result
-
-        return outputs
+    def list_tool_outputs(self) -> dict[str, OMessage]:
+        """Get every stored tool message as a dict keyed by
+            `call_id`.
+        """
+        sqb = self.dbsession.messages().query().equal(
+            'role', Role.TOOL.value
+        )
+        return {m.call_id: _db_to_omessage(m) for m in sqb.get()}
 
     def _create_fsm_autosave_hook(self) -> Callable:
         session = self

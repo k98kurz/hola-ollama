@@ -417,17 +417,11 @@ class ChatHarness:
                         f"callid={tc.call_id}>\n"
                         f"{render_tool_result(result)}\n</tool>{RESET}\n"
                     )
-                tool_message = Message(
-                    role=Role.TOOL,
-                    content=render_tool_result(result),
-                    tool_name=tc.function.name,
-                    call_id=tc.call_id,
+                tool_message = self.session.add_tool_output(
+                    self.model, self.phase, tc.call_id,
+                    tc.function.name, result
                 )
                 self.history.append(tool_message)
-                saved_tool = self.session.add_message(
-                    self.model, self.phase, tool_message
-                )
-                tool_message.sequence = saved_tool.sequence
 
         self._steer = False
 

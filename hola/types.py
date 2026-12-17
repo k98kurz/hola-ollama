@@ -92,6 +92,7 @@ class Message:
     tool_name: str | None = None
     call_id: str | None = None
     stats: ResponseStats | None = None
+    details: dict | None = None
 
     def extra_context_chars(self) -> int:
         thinking = len(self.thinking) if self.thinking else 0
@@ -235,11 +236,22 @@ class SessionProtocol(Protocol):
         ...
 
     def add_tool_output(
-            self, call_id: str, result: object, tool_name: str | None = None,
-            phase: str | None = None
-        ) -> None:
-        """Store a tool result for `call_id` as a tool-role message.
-            `tool_name` and `phase` are optional metadata.
+            self, model: str, phase: str, call_id: str,
+            tool_name: str, result: object
+        ) -> Message:
+        """Store a tool result for `call_id` as a `Role.TOOL` message
+            of `phase` whose content is the rendered tool result.
+            Returns the stored message with its sequence set.
+        """
+        ...
+
+    def get_tool_output(self, call_id: str) -> Message | None:
+        """Get the stored tool message for `call_id`, or `None`."""
+        ...
+
+    def list_tool_outputs(self) -> dict[str, Message]:
+        """Get every stored tool message as a dict keyed by
+            `call_id`.
         """
         ...
 

@@ -24,6 +24,9 @@ source venv/bin/activate  # REQUIRED before ALL Python commands
   or two places. Constants are for control logic, i.e. `if` conditions.
 - Do NOT assume that every method must be private (prefixed with `_`). ALWAYS use
   ordinary method names unless you have a specific reason not to.
+- Minimize pointless churn; if a line of code works as written, don't change it.
+- Minimize number of lines; if an expression fits on one line without going over
+  the char limit, do not split across multiple lines (e.g. `value_assert`s).
 - When writing ephemeral test code, use a minimum number of print statements to
   conserve output tokens.
 - NEVER create sessions with `portable=False` in tests. ALWAYS use `portable=True`.

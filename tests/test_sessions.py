@@ -405,63 +405,64 @@ class TestSessionDataStorage(unittest.TestCase):
         ], contents
 
     def test_tool_outputs_crud(self):
-        """Test tool output add, get, list, delete operations."""
-        call_id = "call_123"
-        result = {"status": "success", "data": [1, 2, 3]}
-        self.session.add_tool_output(call_id, result)
+        """`add_tool_output` stores a rendered `Role.TOOL` message;
+            `get_tool_output` and `list_tool_outputs` read it back.
+        """
+        m = self.session.add_tool_output(
+            MODEL, "TEST", "call_123", "lookup",
+            {"status": "success", "data": [1, 2, 3]}
+        )
+        assert m.role is Role.TOOL, m
+        assert m.content == '{"status": "success", "data": [1, 2, 3]}', m
+        assert m.tool_name == "lookup", m
+        assert m.call_id == "call_123", m
+        assert m.sequence > 0, m
 
-        retrieved = self.session.get_tool_output(call_id)
-        assert retrieved == result, retrieved
+        retrieved = self.session.get_tool_output("call_123")
+        assert retrieved is not None, retrieved
+        assert retrieved.content == m.content, retrieved
+        assert retrieved.sequence == m.sequence, retrieved
 
-        outputs = {
-            "call_1": {"result": 1},
-            "call_2": {"result": 2},
-            "call_3": {"result": 3},
-        }
-        for call_id, result in outputs.items():
-            self.session.add_tool_output(call_id, result)
-
-        all_outputs = self.session.list_tool_outputs()
-        assert len(all_outputs) == 4, len(all_outputs)
+        for i in range(3):
+            self.session.add_tool_output(
+                MODEL, "TEST", f"call_{i}", "lookup", {"value": i}
+            )
+        outputs = self.session.list_tool_outputs()
+        assert len(outputs) == 4, outputs
+        assert outputs["call_123"].content == m.content, outputs
 
     def test_tool_outputs_filtering(self):
-        """Test tool output filtering scenarios."""
-        call_ids = ["call_a", "call_b", "call_c"]
-        for i, call_id in enumerate(call_ids):
-            self.session.add_tool_output(call_id, {"value": i})
+        """Tool outputs are keyed by call id and unknown ids read as
+            `None`.
+        """
+        for i in range(3):
+            self.session.add_tool_output(
+                MODEL, "TEST", f"call_{'abc'[i]}", "t", {"value": i}
+            )
 
         outputs = self.session.list_tool_outputs()
-        assert len(outputs) == 3, len(outputs)
-        for call_id in call_ids:
-            assert call_id in outputs, call_id
+        assert sorted(outputs) == ["call_a", "call_b", "call_c"], outputs
 
-        result = self.session.get_tool_output("nonexistent_call")
-        assert result is None, result
+        assert self.session.get_tool_output("nonexistent") is None
 
-        outputs = self.session.list_tool_outputs()
-        assert len(outputs) == 3, len(outputs)
-
-    def test_tool_output_phase_and_call_id_mapping(self):
-        """Tool outputs accept an optional phase and get_history maps
-            call_id and tool_name onto the returned message.
+    def test_tool_output_history_mapping(self):
+        """Tool outputs land in the phase history with `call_id`,
+            `tool_name`, and rendered content mapped onto the message.
         """
         self.session.add_tool_output(
-            "call_phased", {"v": 1}, tool_name="doit", phase="EXEC"
+            MODEL, "EXEC", "call_phased", "doit", {"v": 1}
         )
-        self.session.add_tool_output("call_plain", {"v": 2})
 
         phased = self.session.get_history(
             "EXEC", only_since_last_compaction=False
         )
-        assert any(m.call_id == "call_phased" for m in phased), phased
-        assert not any(m.call_id == "call_plain" for m in phased), phased
+        assert len(phased) == 1, phased
+        assert phased[0].call_id == "call_phased", phased
+        assert phased[0].tool_name == "doit", phased
+        assert phased[0].content == '{"v": 1}', phased
 
-        all_history = self.session.get_history()
-        by_call = {m.call_id: m for m in all_history if m.call_id}
-        assert "call_phased" in by_call, by_call
-        assert "call_plain" in by_call, by_call
-        assert by_call["call_phased"].tool_name == "doit", by_call
-        assert by_call["call_plain"].tool_name is None, by_call
+        other = self.session.get_history("OTHER")
+        assert other == [], other
 
     def test_ripple_renumber(self):
         """`ripple_renumber` shifts messages at or above a sequence
