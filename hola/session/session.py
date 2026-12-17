@@ -198,9 +198,7 @@ class Session:
             newest selected message is occupied, the messages at and
             above it are rippled forward by 2 to make room.
         """
-        value_assert(
-            message_sequences, 'message_sequences cannot be empty'
-        )
+        value_assert(message_sequences, 'message_sequences cannot be empty')
         non_compaction = self.dbsession.messages().query().equal(
             'phase', phase
         ).is_in(
@@ -300,6 +298,68 @@ class Session:
             self.sequence = 0
         elif phase is None:
             self.sequence = after_sequence
+
+    def restore_messages(
+            self, phase: str, messages: list[OMessage]
+        ) -> None:
+        """Re-insert previously deleted message rows for `phase`,
+            preserving their original ids, sequences, and compaction
+            marks. Assumes nothing with a colliding sequence has been
+            appended since the rows were deleted.
+        """
+        for m in messages:
+            dbm = DBMessage({
+                'id': m.id,
+                'session_id': self.session_id,
+                'sequence': m.sequence,
+                'role': m.role.value,
+                'model': m.model or None,
+                'phase': phase,
+                'tool_name': m.tool_name,
+                'call_id': m.call_id,
+                'estimated_tokens': m.estimated_tokens,
+                'tokens': m.tokens,
+                'content': m.content,
+                'thinking': m.thinking,
+                'compacted_by': m.compacted_by,
+                'is_compaction': m.is_compaction,
+            })
+            dbm.details = {'tool_calls': m.tool_calls}
+            dbm.save()
+        self.sequence = max(
+            self.sequence, max((m.sequence for m in messages), default=0)
+        )
+
+    def clear_compacted_marks(self, compaction_id: str) -> None:
+        """Clear the `compacted_by` column on every message marked
+            as compacted by the given compaction message ID.
+        """
+        value_assert(compaction_id, 'compaction_id cannot be empty')
+        self.dbsession.messages().query().equal(
+            'compacted_by', compaction_id
+        ).update({'compacted_by': None})
+
+    def get_compacted_marks(self, compaction_id: str) -> list[str]:
+        """Return the IDs of the message rows marked as compacted
+            by the given compaction message ID.
+        """
+        value_assert(compaction_id, 'compaction_id cannot be empty')
+        rows = self.dbsession.messages().query().equal(
+            'compacted_by', compaction_id
+        ).select(['id']).get()
+        return [row.id for row in rows]
+
+    def set_compacted_marks(
+            self, compaction_id: str, message_ids: list[str]
+        ) -> None:
+        """Set the `compacted_by` column of the message rows with
+            the given IDs to the compaction message ID.
+        """
+        value_assert(compaction_id, 'compaction_id cannot be empty')
+        value_assert(message_ids, 'message_ids cannot be empty')
+        self.dbsession.messages().query().is_in(
+            'id', message_ids
+        ).update({'compacted_by': compaction_id})
 
     def add_tool_output(
             self, call_id: str, result: object, tool_name: str | None = None,

@@ -597,8 +597,8 @@ class TestWorkerIdleGuard(unittest.IsolatedAsyncioTestCase):
         other = Session(f"other_{time.time_ns()}", portable=True)
         harness._processing = True
 
-        for cmd in ("/clear", "/new", "/rollback", "/session name foo",
-                    "/config context max 8192"):
+        for cmd in ("/clear", "/new", "/rollback", "/rollforward",
+                    "/session name foo", "/config context max 8192"):
             out = await self.run_command(harness, cmd)
             assert BUSY_REFUSAL in out
             assert [m.content for m in harness.history] == ["seed"]
@@ -637,6 +637,219 @@ class TestWorkerIdleGuard(unittest.IsolatedAsyncioTestCase):
         assert BUSY_REFUSAL not in out
         assert "Session history cleared" in out
         assert harness.history == []
+
+
+class TestRollbackRollforward(unittest.IsolatedAsyncioTestCase):
+    """`/rollback` buffers removed messages and can roll back past
+        a compaction boundary, clearing its compaction marks;
+        `/rollforward` re-applies the most recent buffer set and
+        restores those marks. No server needed.
+    """
+    def setUp(self):
+        initialize(True)
+        self.session_id = f"test_rollback_{time.time_ns()}"
+        self.session = Session(self.session_id, portable=True)
+        dead_config = ClientConfig(base_url=DEAD_URL, retry_delay=0.0)
+        self.client = OllamaClient(config=dead_config)
+        self._real_stdout = ainput.stdout
+        ainput.stdout = io.StringIO()
+
+    async def asyncTearDown(self):
+        ainput.stdout = self._real_stdout
+        await self.client.close()
+        with suppress(SessionNotFoundError):
+            self.session.delete()
+        hola_dir = Path.cwd() / ".hola"
+        if hola_dir.exists():
+            shutil.rmtree(hola_dir)
+
+    def make_harness(self):
+        console = Console("you> ")
+        return ChatHarness(
+            self.client, TEST_MODEL, console,
+            system=NO_TOOLS_CONTROL, show_thinking=False,
+            tools=[], session=self.session,
+        )
+
+    async def run_command(self, harness, text):
+        """Run a slash command, returning captured console output."""
+        ainput.stdout = io.StringIO()
+        await harness.handle_slash_command(text)
+        return ainput.stdout.getvalue()
+
+    def add_turn(self, index: int) -> None:
+        """Append one user/assistant turn pair to the session."""
+        for role, tag in ((Role.USER, "u"), (Role.ASSISTANT, "a")):
+            self.session.add_message(
+                TEST_MODEL, AGENT_PHASE,
+                Message(role=role, content=f"{tag}{index}"),
+            )
+
+    def seed_turns(self, count: int) -> ChatHarness:
+        """Seed `count` turn pairs and return a harness reloaded
+            from the session.
+        """
+        for i in range(count):
+            self.add_turn(i)
+        harness = self.make_harness()
+        harness.history = self.session.get_history(AGENT_PHASE)
+        return harness
+
+    def compact(self, harness) -> Message:
+        """Directly compact all current phase messages; returns the
+            compaction message.
+        """
+        history = self.session.get_history(AGENT_PHASE)
+        self.session.insert_compaction(
+            TEST_MODEL, AGENT_PHASE, "summary",
+            [m.sequence for m in history],
+        )
+        harness.history = self.session.get_history(AGENT_PHASE)
+        return harness.history[0]
+
+    async def test_round_trip_preserves_ids(self):
+        harness = self.seed_turns(2)
+        ids_before = [m.id for m in harness.history]
+
+        out = await self.run_command(harness, "/rollback")
+        assert "rolled back one turn" in out, out
+        assert [m.content for m in harness.history] == ["u0", "a0"]
+
+        out = await self.run_command(harness, "/rollforward")
+        assert "rolled forward 2 messages" in out, out
+        assert [m.content for m in harness.history] == [
+            "u0", "a0", "u1", "a1",
+        ]
+        assert harness.rollback_buffer == []
+        assert [m.id for m in harness.history] == ids_before
+
+        out = await self.run_command(harness, "/rollforward")
+        assert "nothing to roll forward" in out, out
+
+    async def test_lifo_stack(self):
+        harness = self.seed_turns(2)
+        await self.run_command(harness, "/rollback")
+        await self.run_command(harness, "/rollback")
+        assert harness.history == []
+
+        await self.run_command(harness, "/rollforward")
+        assert [m.content for m in harness.history] == ["u0", "a0"]
+        await self.run_command(harness, "/rollforward")
+        assert [m.content for m in harness.history] == [
+            "u0", "a0", "u1", "a1",
+        ]
+
+    async def test_past_compaction_and_back(self):
+        harness = self.seed_turns(2)
+        compaction = self.compact(harness)
+        assert [m.is_compaction for m in harness.history] == [True]
+
+        self.add_turn(2)
+        harness.history = self.session.get_history(AGENT_PHASE)
+
+        out = await self.run_command(harness, "/rollback")
+        assert "rolled back one turn" in out, out
+        assert [m.is_compaction for m in harness.history] == [True]
+
+        out = await self.run_command(harness, "/rollback")
+        assert "rolled back past compaction" in out, out
+        assert "4 messages restored" in out, out
+        restored = self.session.get_history(AGENT_PHASE)
+        assert [m.content for m in restored] == ["u0", "a0", "u1", "a1"]
+        assert all(m.compacted_by is None for m in restored), restored
+
+        await self.run_command(harness, "/rollforward")
+        recent = self.session.get_history(AGENT_PHASE)
+        assert [m.is_compaction for m in recent] == [True]
+        full = self.session.get_history(
+            AGENT_PHASE, only_since_last_compaction=False
+        )
+        assert [m.compacted_by for m in full[:-1]] == [compaction.id] * 4
+        assert full[-1].is_compaction
+
+        await self.run_command(harness, "/rollforward")
+        full = self.session.get_history(
+            AGENT_PHASE, only_since_last_compaction=False
+        )
+        assert [m.content for m in full] == [
+            "u0", "a0", "u1", "a1", "summary", "u2", "a2",
+        ]
+
+    async def test_exact_marks_across_multiple_compactions(self):
+        """Rolling back past a second compaction and forward again
+            must restore each compaction's exact mark set: rows
+            marked by the first compaction keep its id, rows the
+            second compaction never selected stay unmarked, and the
+            compaction rows themselves stay unmarked.
+        """
+        harness = self.seed_turns(1)
+        first = self.compact(harness)
+        self.add_turn(1)
+        self.add_turn(2)
+        window = self.session.get_history(AGENT_PHASE)
+        selected = [
+            m.sequence for m in window
+            if m.content in ("u1", "a1", "u2")
+        ]
+        self.session.insert_compaction(
+            TEST_MODEL, AGENT_PHASE, "summary two", selected
+        )
+        harness.history = self.session.get_history(AGENT_PHASE)
+        assert [m.content for m in harness.history] == [
+            "summary two", "a2",
+        ]
+        second_id = harness.history[0].id
+
+        def marks_by_content():
+            full = self.session.get_history(
+                AGENT_PHASE, only_since_last_compaction=False
+            )
+            return {m.content: m.compacted_by for m in full}
+
+        marks = marks_by_content()
+        assert marks["u0"] == first.id, marks
+        assert marks["u1"] == second_id, marks
+        assert marks["a2"] is None, marks
+
+        out = await self.run_command(harness, "/rollback")
+        assert "rolled back past compaction" in out, out
+        assert "3 messages restored" in out, out
+        marks = marks_by_content()
+        assert marks["u0"] == first.id, marks
+        assert marks["u1"] is None, marks
+        assert marks["a1"] is None, marks
+        assert marks["u2"] is None, marks
+
+        out = await self.run_command(harness, "/rollforward")
+        assert "rolled forward 2 messages" in out, out
+        assert harness.rollback_buffer == []
+        assert [m.content for m in harness.history] == [
+            "summary two", "a2",
+        ]
+        marks = marks_by_content()
+        assert marks["u0"] == first.id, marks
+        assert marks["a0"] == first.id, marks
+        assert marks["u1"] == second_id, marks
+        assert marks["a1"] == second_id, marks
+        assert marks["u2"] == second_id, marks
+        assert marks["a2"] is None, marks
+        assert marks["summary"] is None, marks
+        assert marks["summary two"] is None, marks
+
+    async def test_buffer_cleared_by_submit_and_clear(self):
+        harness = self.seed_turns(2)
+        await self.run_command(harness, "/rollback")
+        assert len(harness.rollback_buffer) == 1
+
+        await harness.submit("next")
+        assert harness.rollback_buffer == []
+
+        await self.run_command(harness, "/rollback")
+        assert len(harness.rollback_buffer) == 1
+        await self.run_command(harness, "/clear")
+        assert harness.rollback_buffer == []
+        out = await self.run_command(harness, "/rollforward")
+        assert "nothing to roll forward" in out, out
 
 
 if __name__ == "__main__":

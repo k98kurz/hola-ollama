@@ -99,6 +99,18 @@ class Message:
         return thinking + tc
 
 
+@validated_dataclass
+class RollbackEntry:
+    """A set of messages removed by one rollback, buffered for a
+        possible rollforward. `marks` maps each compaction message ID
+        among `messages` to the IDs of the rows it had marked as
+        compacted, so the exact marks can be restored instead of
+        re-deriving them from sequences.
+    """
+    messages: list[Message]
+    marks: dict[str, list[str]]
+
+
 @runtime_checkable
 class TokenEstimatable(Protocol):
     """Protocol for messages that consume context window space
@@ -190,6 +202,35 @@ class SessionProtocol(Protocol):
         ) -> None:
         """Clear conversation history, optionally only for a specific
             phase or beyond a specific sequence number.
+        """
+        ...
+
+    def restore_messages(
+            self, phase: str, messages: list[Message]
+        ) -> None:
+        """Re-insert previously deleted message rows for `phase`,
+            preserving their original ids, sequences, and compaction
+            marks.
+        """
+        ...
+
+    def clear_compacted_marks(self, compaction_id: str) -> None:
+        """Clear the `compacted_by` column on every message marked
+            as compacted by the given compaction message ID.
+        """
+        ...
+
+    def get_compacted_marks(self, compaction_id: str) -> list[str]:
+        """Return the IDs of the message rows marked as compacted
+            by the given compaction message ID.
+        """
+        ...
+
+    def set_compacted_marks(
+            self, compaction_id: str, message_ids: list[str]
+        ) -> None:
+        """Set the `compacted_by` column of the message rows with
+            the given IDs to the compaction message ID.
         """
         ...
 

@@ -17,7 +17,8 @@ from hola.tools.compat import process_assistant_message
 from hola.tools.core import execute_tool_call
 from hola.tools.types import ToolCall, ToolDefinition
 from hola.types import (
-    ChatResponse, ChatResponseChunk, Message, ResponseStats, Role, SessionProtocol
+    ChatResponse, ChatResponseChunk, Message, ResponseStats, RollbackEntry,
+    Role, SessionProtocol
 )
 import asyncio
 import contextlib
@@ -52,6 +53,7 @@ class ChatHarness:
         self.client = client
         self.console = console
         self.history: list[Message] = []
+        self.rollback_buffer: list[RollbackEntry] = []
         self.queue: asyncio.Queue[Message] = asyncio.Queue()
         self._worker_task: asyncio.Task | None = None
         self._bg_tasks: set[asyncio.Task] = set()
@@ -242,7 +244,10 @@ class ChatHarness:
             await context["console"].write_stream("\n")
 
     async def submit(self, text: str) -> None:
-        """Queue a user message for the worker."""
+        """Queue a user message for the worker. A new prompt
+            invalidates any pending rollback buffer.
+        """
+        self.rollback_buffer.clear()
         self.queue.put_nowait(Message(role=Role.USER, content=text))
         await self.console.write_line("\n")
 
@@ -257,6 +262,7 @@ class ChatHarness:
         session.set_permission_hook(self._permission_hook)
         self.resolve_pending_approval("deny")
         self._pending_approval = None
+        self.rollback_buffer.clear()
         self.history = session.get_history(self.phase)
         await self.reprint()
 

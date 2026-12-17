@@ -18,7 +18,7 @@ from hola.session import (
 from hola.session.exceptions import SessionNotFoundError
 from hola.tools.core import execute_tool_call
 from hola.tools.types import ToolCall, ToolCallFunction
-from hola.types import Message, Role, SessionProtocol
+from hola.types import Message, RollbackEntry, Role, SessionProtocol
 import asyncio
 import json
 
@@ -150,6 +150,22 @@ def _carry_phase_instructions(harness: "ChatHarness") -> dict[str, str] | None:
         replacement session inherits it.
     """
     return harness.session.config.get('phase_instructions') or None
+
+
+def _capture_marks(
+        session: SessionProtocol, messages: list[Message]
+    ) -> dict[str, list[str]]:
+    """For each compaction message among `messages`, read the IDs
+        of the rows it has marked as compacted. Read-only; the
+        caller buffers the result before clearing the marks so a
+        rollforward can restore the exact set instead of
+        re-deriving it from sequences.
+    """
+    marks = {}
+    for m in messages:
+        if m.is_compaction:
+            marks[m.id] = session.get_compacted_marks(m.id)
+    return marks
 
 
 async def _show_context_config(harness: "ChatHarness") -> None:
@@ -362,25 +378,77 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         if not harness.history:
             await harness.console.write_line("nothing to roll back")
             return
-        user_messages = []
-        for i, m in enumerate(harness.history):
-            if m.role is Role.USER:
-                user_messages.append(i)
-        if len(user_messages) < 2:
-            harness.history.clear()
-            harness.session.clear_history(phase=harness.phase)
-            await harness.console.write_line("roll back cleared history")
-            return
-        rollback_to = user_messages[-1]
-        harness.session.clear_history(
-            phase=harness.phase,
-            after_sequence=harness.history[rollback_to].sequence - 1,
-        )
-        harness.history = [
-            m for i, m in enumerate(harness.history)
-            if i < rollback_to
+        history = harness.history
+        session = harness.session
+        user_indices = [
+            i for i, m in enumerate(history) if m.role is Role.USER
         ]
-        await harness.console.write_line("rolled back one turn")
+        if user_indices:
+            rollback_to = user_indices[-1]
+            removed = history[rollback_to:]
+            marks = _capture_marks(session, removed)
+            harness.rollback_buffer.append(RollbackEntry(removed, marks))
+            session.clear_history(
+                phase=harness.phase,
+                after_sequence=history[rollback_to].sequence - 1,
+            )
+            for compaction_id in marks:
+                session.clear_compacted_marks(compaction_id)
+            harness.history = history[:rollback_to]
+            if rollback_to:
+                await harness.console.write_line("rolled back one turn")
+            else:
+                await harness.console.write_line(
+                    "roll back cleared history"
+                )
+            return
+        if history[0].is_compaction:
+            boundary = history[0]
+            removed = list(history)
+            marks = _capture_marks(session, removed)
+            harness.rollback_buffer.append(RollbackEntry(removed, marks))
+            session.clear_history(
+                phase=harness.phase,
+                after_sequence=boundary.sequence - 1,
+            )
+            for compaction_id in marks:
+                session.clear_compacted_marks(compaction_id)
+            harness.history = session.get_history(harness.phase)
+            restored = sum(1 for m in harness.history if not m.is_compaction)
+            await harness.console.write_line(
+                f"rolled back past compaction; "
+                f"{restored} messages restored"
+            )
+            return
+        removed = list(history)
+        marks = _capture_marks(session, removed)
+        harness.rollback_buffer.append(RollbackEntry(removed, marks))
+        session.clear_history(phase=harness.phase)
+        for compaction_id in marks:
+            session.clear_compacted_marks(compaction_id)
+        harness.history = []
+        await harness.console.write_line("roll back cleared history")
+
+    @harness.slash(
+        "rollforward", "reapply the messages removed by the last rollback"
+    )
+    async def rollforward(_: str):
+        if await refuse_if_busy(harness):
+            return
+        if not harness.rollback_buffer:
+            await harness.console.write_line("nothing to roll forward")
+            return
+        entry = harness.rollback_buffer[-1]
+        harness.session.restore_messages(harness.phase, entry.messages)
+        for compaction_id, message_ids in entry.marks.items():
+            harness.session.set_compacted_marks(
+                compaction_id, message_ids
+            )
+        harness.rollback_buffer.pop()
+        harness.history = harness.session.get_history(harness.phase)
+        await harness.console.write_line(
+            f"rolled forward {len(entry.messages)} messages"
+        )
 
     @harness.slash("reprint", "reprint message history")
     async def reprint(_: str):
@@ -434,6 +502,7 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         if await refuse_if_busy(harness):
             return
         harness.history.clear()
+        harness.rollback_buffer.clear()
         harness.session.clear_history(phase=harness.phase)
         await harness.console.write_line("Session history cleared")
 
@@ -457,6 +526,7 @@ def register_slash_commands(harness: "ChatHarness") -> None:
             await harness.console.write_line("nothing new to compact")
             return
         harness.history = harness.session.get_history(harness.phase)
+        harness.rollback_buffer.clear()
         await harness.console.write_line("History compacted:")
         await harness.console.write_line(f"{result.content}\n")
 
@@ -654,6 +724,7 @@ def register_slash_commands(harness: "ChatHarness") -> None:
     async def steer(text: str):
         msg = text[6:].strip()
         if msg:
+            harness.rollback_buffer.clear()
             if harness.queue.empty():
                 harness.queue.put_nowait(
                     Message(role=Role.USER, content=msg)
