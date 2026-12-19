@@ -70,10 +70,8 @@ def get_target(session: SessionProtocol, phase: str) -> int | float:
 def check_context_threshold(session: SessionProtocol, phase: str) -> bool:
     """Check if current phase context exceeds threshold. When a
         measured token baseline exists for the phase, it anchors the
-        estimate: it covers the system prompt and every message up to
-        the baseline sequence, so only messages after it are added on
-        top. Without a baseline the size falls back to the pure
-        per-message estimate.
+        estimate: it already covers the system prompt and every
+        message up to its sequence, so only later messages are added.
     """
     threshold = get_threshold(session, phase)
     messages = session.get_history(phase)
@@ -212,11 +210,8 @@ def split_message(
     """Splits a message into a head for summarization and a tail
         section for retention. The head keeps the original role,
         sequence, thinking, and real `tool_calls` for summarizer
-        fidelity, but gets a fresh token estimate. The tail section
-        starts with the continuation header, contains the newest part
-        of the content, and ends with a textual digest of the tool
-        calls, if any. `retain_chars` is a strict character budget for
-        the entire tail section.
+        fidelity. `retain_chars` is a strict character budget for the
+        entire tail section, header and tool-call digest included.
     """
     digest = _format_tool_calls_digest(message.tool_calls)
     digest_section = f'\n\n{digest}' if digest else ''
@@ -242,20 +237,11 @@ def split_message(
 def split_oversized_last_message(
         session: SessionProtocol, phase: str, to_compact: list[Message],
     ) -> tuple[list[Message], str | None]:
-    """Splits the phase's most recent message when it is too large to
-        retain whole without keeping the context over the threshold
-        after compaction. Returns the updated compaction selection plus
-        the tail section to append to the compaction message content,
-        or `None` for the tail section when no split is needed. The
-        retained size is computed in one pass: the threshold minus a
-        reserve for the compaction message itself (config key
-        `context_compaction_reserve`, in tokens, defaulting to
-        `DEFAULT_COMPACTION_RESERVE_RATIO` of the target and clamped to
-        half the threshold) minus the size of the other retained
-        messages. The token budget is converted to a character budget
-        for the tail using the message's own characters-per-token
-        density, derived from measured tokens when available and
-        clamped to [0.5, 8.0].
+    """Splits the phase's most recent message when retaining it whole
+        would keep the context over the threshold after compaction.
+        Returns the updated compaction selection plus the tail section
+        to append to the compaction message content, or `None` for the
+        tail section when no split is needed.
     """
     history = session.get_history(phase)
     if not history:
@@ -288,12 +274,54 @@ def split_oversized_last_message(
     return updated, tail_section
 
 
+def render_transcript(
+        messages: list[Message], *,
+        include_tool_content: bool = True,
+        include_thinking: bool = True,
+    ) -> str:
+    """Render a transcript as a single blob of text. Merely sending the
+        full conversation history results in confusion and continuation
+        behavior rather than compaction. Optionally drop tool content
+        and/or thinking tokens to help recover from errors due to
+        context window exhaustion.
+    """
+    blocks = []
+    for m in messages:
+        if m.is_compaction:
+            blocks.append(f'[previous summary] {m.content}')
+        elif m.role is Role.USER:
+            blocks.append(f'[user] {m.content}')
+        elif m.role is Role.SYSTEM:
+            blocks.append(f'[system] {m.content}')
+        elif m.role is Role.ASSISTANT:
+            block = ''
+            if include_thinking and m.thinking:
+                block = f'[thinking] {m.thinking}\n'
+            if m.content:
+                block += f'[assistant] {m.content}'
+            for tc in m.tool_calls or []:
+                args = json.dumps(tc.function.arguments)
+                if  (   not include_tool_content
+                        and len(args) > DIGEST_MAX_VALUE_CHARS
+                    ):
+                    args = args[:DIGEST_MAX_VALUE_CHARS] + '...'
+                block += f'\n[called {tc.function.name}] {args}'
+            blocks.append(block)
+        elif m.role is Role.TOOL and include_tool_content:
+            blocks.append(f'[tool: {m.tool_name}] {m.content}')
+    return '\n\n'.join(blocks)
+
+
 async def compact_messages(
         client: LLMClient, model: str, messages: list[Message],
         adapter: Adapter, tools: list[ToolDefinition] | None = None, **kwargs
     ) -> ChatResponse | GenerateResponse:
     instructions = generate_prompt("COMPACTION", **kwargs)
-    request = adapter(instructions, messages, tools, model)
+    transcript = render_transcript(messages)
+    request = adapter(
+        instructions, [Message(role=Role.USER, content=transcript)],
+        tools, model,
+    )
     request.stream = False
     if isinstance(request, GenerateRequest):
         return await client.generate(request)
@@ -344,30 +372,12 @@ async def autocompact(
         session: SessionProtocol, client: LLMClient, phase: str,
         *, debug: bool = False, force: bool = False, **kwargs
     ) -> Message | None:
-    """Compact old messages for a phase. `force` skips the threshold
-        check, e.g. for compaction at a phase transition. Selection
-        covers the messages since the phase's last compaction,
-        including the compaction message itself (the phase's full
-        history on the first compaction): the newest messages up to
-        the compaction target are retained and everything older is
-        compacted, rolling the existing compaction message into the
-        new summary. The newest message is always retained, even when
-        it alone exceeds the target.
-        When `request` is not provided in `kwargs`, the five most
-        recent user messages for the phase are serialized as a JSON
-        list and used as the compaction request context.
-        When the phase's most recent message is too large to retain
-        whole without keeping the context over the threshold, it is
-        split: the older part is summarized along with the rest of the
-        selection, and the newest part is retained verbatim in the
-        compaction message under a continuation header. Returns the
-        compaction message, or `None` if nothing was compacted; if the
-        only candidate is the phase's existing compaction message, it
-        is returned as-is. Failed attempts are retried with exponential
-        backoff, configured by `compaction_retries`,
-        `compaction_retry_delay`, and `compaction_retry_delay_mult`;
-        when `debug` is True the first failure is raised immediately
-        instead.
+    """Compact old messages for a phase, replacing them with a
+        summary message. `force` skips the threshold check, e.g. for
+        compaction at a phase transition. Returns the compaction
+        message, or `None` if nothing was compacted. When `debug` is
+        True the first compaction failure is raised immediately
+        instead of being retried.
     """
     if not force and not check_context_threshold(session, phase):
         return
@@ -379,13 +389,13 @@ async def autocompact(
     messages, tail_section = split_oversized_last_message(
         session, phase, messages
     )
+    if not messages:
+        return
     if  (   tail_section is None
             and len(messages) == 1
             and messages[0].is_compaction
-    ):
+        ):
         return messages[0]
-    if not messages:
-        return
     if not kwargs.get('request'):
         request = _serialize_recent_user_messages(session, phase)
         if request:
@@ -442,5 +452,6 @@ async def autocompact(
     sequences = [m.sequence for m in messages]
     session.insert_compaction(model, phase, content, sequences)
     session.reset_token_baseline(phase)
-    return Message(role=Role.SYSTEM, content=content, model=model)
-
+    return Message(
+        role=Role.SYSTEM, content=content, model=model, is_compaction=True
+    )

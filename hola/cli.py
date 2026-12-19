@@ -3,6 +3,7 @@ from importlib.resources import files
 from hola.cui.basic.chat import DEFAULT_HOST, DEFAULT_MODEL, run_chat
 from hola.cui.basic.commands import parse_mode
 from hola.permissions import Permission
+from hola.session import list_sessions_with_names
 from hola.tools import get_tool, list_tools
 from hola.tools.types import ToolDefinition
 import argparse
@@ -253,6 +254,11 @@ def main() -> None:
         ),
         default=None,
     )
+    chat_parser.add_argument(
+        '--list-sessions',
+        action='store_true',
+        help='Just list out sessions',
+    )
 
     # Add subcommands
     subparsers.add_parser(
@@ -314,6 +320,12 @@ def main() -> None:
     elif args.command == 'codex':
         codex_skill_command()
     elif args.command == 'chat':
+        if args.list_sessions:
+            portable = not args.global_config
+            pairs = list_sessions_with_names(portable)
+            for sid, name in sorted(pairs):
+                print(f"{sid} {name or ''}")
+            return
         host = args.host if args.host is not None else DEFAULT_HOST
         show_thinking = not args.no_thinking
         tools = resolve_tools_arg(args.tools)

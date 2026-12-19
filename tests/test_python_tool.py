@@ -145,6 +145,7 @@ for cls in ().__class__.__bases__[0].__subclasses__():
         assert len(DEFAULT_ALLOWED_MODULES) > 0, DEFAULT_ALLOWED_MODULES
         assert 'math' in DEFAULT_ALLOWED_MODULES, DEFAULT_ALLOWED_MODULES
         assert 'json' in DEFAULT_ALLOWED_MODULES, DEFAULT_ALLOWED_MODULES
+        assert 'hashlib' in DEFAULT_ALLOWED_MODULES, DEFAULT_ALLOWED_MODULES
 
     def test_allowed_modules(self):
         test_cases = [
@@ -152,6 +153,10 @@ for cls in ().__class__.__bases__[0].__subclasses__():
             ("import json\nprint(json.dumps({'key': 'value'}))", '"key"'),
             ("import re\nprint(re.sub(r'hello', 'world', 'hello there'))",
              "world there"),
+            ("import hashlib\n"
+             "print(hashlib.sha256(b'x').hexdigest())",
+             "2d711642b726b04401627ca9fbac32f5c"
+             "8530fb1903cc4db02258717921a4881"),
         ]
         for code, expected in test_cases:
             result = python(code, timeout=5)

@@ -522,13 +522,10 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         if result is None:
             await harness.console.write_line("nothing to compact")
             return
-        if result.is_compaction:
-            await harness.console.write_line("nothing new to compact")
-            return
         harness.history = harness.session.get_history(harness.phase)
         harness.rollback_buffer.clear()
         await harness.console.write_line("History compacted:")
-        await harness.console.write_line(f"{result.content}\n")
+        await harness.console.write_line(result.content)
 
     @harness.slash(
         "config", "show or set session config: /config "

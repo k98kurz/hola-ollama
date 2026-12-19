@@ -12,6 +12,7 @@ from hola.session import Session
 from hola.session.compaction import (
     check_context_threshold,
     get_messages_to_compact,
+    render_transcript,
     split_oversized_last_message,
     split_message,
     autocompact,
@@ -549,6 +550,51 @@ class TestSplitMessage(unittest.TestCase):
         )
         digest = _format_tool_calls_digest([tc])
         assert digest == f'{TOOL_CALLS_HEADER}\n- [search] [query: cats]'
+
+
+class TestRenderTranscript(unittest.TestCase):
+    """Tests for render_transcript."""
+    def test_default_rendering(self):
+        tc = ToolCall(function=ToolCallFunction(
+            name='search', arguments={'query': 'cats'},
+        ))
+        messages = [
+            Message(role=Role.USER, content='hi'),
+            Message(
+                role=Role.ASSISTANT, content='ok', thinking='hmm',
+                tool_calls=[tc],
+            ),
+            Message(role=Role.TOOL, content='the result', tool_name='search'),
+            Message(role=Role.SYSTEM, content='rules'),
+            Message(
+                role=Role.SYSTEM, content='old summary', is_compaction=True,
+            ),
+        ]
+        result = render_transcript(messages)
+        assert result == (
+            '[user] hi\n\n[thinking] hmm\n[assistant] ok\n'
+            '[called search] {"query": "cats"}\n\n'
+            '[tool: search] the result\n\n[system] rules\n\n'
+            '[previous summary] old summary'
+        ), result
+
+    def test_drop_thinking_and_tool_content(self):
+        tc = ToolCall(function=ToolCallFunction(
+            name='search', arguments={'query': 'q' * 200},
+        ))
+        messages = [
+            Message(
+                role=Role.ASSISTANT, content='ok', thinking='hmm',
+                tool_calls=[tc],
+            ),
+            Message(role=Role.TOOL, content='the result', tool_name='search'),
+        ]
+        result = render_transcript(
+            messages, include_tool_content=False, include_thinking=False
+        )
+        assert result == (
+            '[assistant] ok\n[called search] {"query": "' + 'q' * 89 + '...'
+        ), result
 
 
 class TestResolveCompactionContent(unittest.TestCase):

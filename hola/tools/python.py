@@ -34,6 +34,7 @@ DEFAULT_ALLOWED_MODULES = [
     'datetime',
     'decimal',
     'fractions',
+    'hashlib',
     'itertools',
     'json',
     'math',
