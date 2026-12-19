@@ -750,18 +750,142 @@ class TestSessionDataStorage(unittest.TestCase):
         assert len(history_no_phase) == 7, len(history_no_phase)
 
     def test_token_baseline_methods(self):
-        """Test token baseline set/get behavior including edge cases."""
-        self.session.set_token_baseline("EXECUTING", 2048)
-        baseline = self.session.get_token_baseline("EXECUTING")
-        assert baseline == 2048, baseline
+        """Test token baseline set/get/reset behavior including
+            the default and overwrite cases.
+        """
+        assert self.session.get_token_baseline("EXECUTING") == (0, 0)
 
-        self.session.set_token_baseline("PLANNING", 4096)
+        self.session.set_token_baseline("EXECUTING", 2048, 10)
+        baseline = self.session.get_token_baseline("EXECUTING")
+        assert baseline == (2048, 10), baseline
+
+        self.session.set_token_baseline("PLANNING", 4096, 4)
         baseline = self.session.get_token_baseline("PLANNING")
-        assert baseline == 4096, baseline
+        assert baseline == (4096, 4), baseline
 
-        self.session.set_token_baseline("EXECUTING", 1024)
+        self.session.set_token_baseline("EXECUTING", 1024, 12)
         baseline = self.session.get_token_baseline("EXECUTING")
-        assert baseline == 1024, baseline
+        assert baseline == (1024, 12), baseline
+
+        self.session.reset_token_baseline("EXECUTING")
+        assert self.session.get_token_baseline("EXECUTING") == (0, 0)
+        self.session.reset_token_baseline("EXECUTING")
+        assert self.session.get_token_baseline("PLANNING") == (4096, 4)
+
+    def test_track_measured_tokens_anchors_baseline(self):
+        """The first measurement anchors the baseline at the latest
+            message sequence without assigning tokens.
+        """
+        self.session.add_message(
+            MODEL, "INIT", OMessage(role=Role.USER, content="hello")
+        )
+        self.session.track_measured_tokens("INIT", 250)
+        base_tokens, base_sequence = self.session.get_token_baseline("INIT")
+        history = self.session.get_history("INIT")
+        assert base_tokens == 250, base_tokens
+        assert base_sequence == history[-1].sequence, base_sequence
+        assert not history[-1].tokens, history[-1]
+
+    def test_track_measured_tokens_distributes_difference(self):
+        """Later measurements distribute the difference over the
+            unmeasured messages since the baseline, proportional to
+            their estimates.
+        """
+        session = self.session
+        session.add_message(
+            MODEL, "INIT", OMessage(role=Role.USER, content="a" * 400)
+        )
+        session.add_message(
+            MODEL, "INIT", OMessage(role=Role.USER, content="b" * 100)
+        )
+        session.track_measured_tokens("INIT", 100)
+        base_sequence = session.get_token_baseline("INIT")[1]
+        session.add_message(
+            MODEL, "INIT", OMessage(role=Role.USER, content="c" * 400)
+        )
+        session.add_message(
+            MODEL, "INIT", OMessage(role=Role.USER, content="d" * 100)
+        )
+        session.track_measured_tokens("INIT", 300)
+        history = session.get_history("INIT")
+        assert history[0].sequence < base_sequence, history
+        assert not history[0].tokens, history[0]
+        assert not history[1].tokens, history[1]
+        c, d = history[2], history[3]
+        assert c.sequence > base_sequence, c.sequence
+        assert d.sequence > base_sequence, d.sequence
+        assert c.tokens + d.tokens == 200, (c.tokens, d.tokens)
+        assert c.tokens > d.tokens > 0, (c.tokens, d.tokens)
+
+    def test_track_measured_tokens_small_difference_sum_exact(self):
+        """Shares are clamped to the remaining difference, so when
+            rounding would overshoot (a difference smaller than the
+            unassigned message count) the assigned tokens still sum
+            to exactly the measured difference.
+        """
+        session = self.session
+        session.add_message(
+            MODEL, "INIT", OMessage(role=Role.USER, content="anchor")
+        )
+        session.track_measured_tokens("INIT", 100)
+        for _ in range(5):
+            session.add_message(
+                MODEL, "INIT", OMessage(role=Role.USER, content="aaaa")
+            )
+        session.track_measured_tokens("INIT", 103)
+        history = session.get_history("INIT")
+        assigned = [m.tokens for m in history[1:]]
+        assert sum(assigned) == 3, assigned
+
+    def test_track_measured_tokens_no_assignment(self):
+        """Zero measurements never anchor, and measurements at or
+            below the running tally assign nothing.
+        """
+        session = self.session
+        session.track_measured_tokens("INIT", 0)
+        assert session.get_token_baseline("INIT") == (0, 0)
+        session.add_message(
+            MODEL, "INIT", OMessage(role=Role.USER, content="a" * 400)
+        )
+        session.track_measured_tokens("INIT", 100)
+        session.add_message(
+            MODEL, "INIT", OMessage(role=Role.USER, content="b" * 400)
+        )
+        session.track_measured_tokens("INIT", 100)
+        history = session.get_history("INIT")
+        assert not history[-1].tokens, history[-1]
+
+    def test_track_measured_tokens_after_baseline_reset(self):
+        """After a compaction-style baseline reset, the new anchor
+            covers messages that already carry assigned tokens; the
+            tally must not double-count them.
+        """
+        session = self.session
+        session.add_message(
+            MODEL, "INIT", OMessage(role=Role.USER, content="a" * 400)
+        )
+        session.track_measured_tokens("INIT", 100)
+        session.add_message(
+            MODEL, "INIT", OMessage(role=Role.USER, content="c" * 400)
+        )
+        session.track_measured_tokens("INIT", 300)
+        session.reset_token_baseline("INIT")
+        session.track_measured_tokens("INIT", 300)
+        session.add_message(
+            MODEL, "INIT", OMessage(role=Role.USER, content="e" * 400)
+        )
+        session.track_measured_tokens("INIT", 400)
+        history = session.get_history("INIT")
+        assert history[-1].tokens == 100, history[-1]
+
+    def test_clear_history_resets_baseline(self):
+        """Clearing a phase's history clears its token baseline."""
+        self.session.add_message(
+            MODEL, "INIT", OMessage(role=Role.USER, content="hello")
+        )
+        self.session.track_measured_tokens("INIT", 250)
+        self.session.clear_history(phase="INIT")
+        assert self.session.get_token_baseline("INIT") == (0, 0)
 
 
 class TestSessionFSMData(unittest.TestCase):

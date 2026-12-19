@@ -68,10 +68,22 @@ def get_target(session: SessionProtocol, phase: str) -> int | float:
 
 
 def check_context_threshold(session: SessionProtocol, phase: str) -> bool:
-    """Check if current phase context exceeds threshold."""
+    """Check if current phase context exceeds threshold. When a
+        measured token baseline exists for the phase, it anchors the
+        estimate: it covers the system prompt and every message up to
+        the baseline sequence, so only messages after it are added on
+        top. Without a baseline the size falls back to the pure
+        per-message estimate.
+    """
     threshold = get_threshold(session, phase)
     messages = session.get_history(phase)
-    context_size = calculate_context_size(messages)
+    base_tokens, base_sequence = session.get_token_baseline(phase)
+    if base_tokens:
+        context_size = base_tokens + calculate_context_size([
+            m for m in messages if m.sequence > base_sequence
+        ])
+    else:
+        context_size = calculate_context_size(messages)
     return context_size >= threshold
 
 
@@ -429,5 +441,6 @@ async def autocompact(
 
     sequences = [m.sequence for m in messages]
     session.insert_compaction(model, phase, content, sequences)
+    session.reset_token_baseline(phase)
     return Message(role=Role.SYSTEM, content=content, model=model)
 

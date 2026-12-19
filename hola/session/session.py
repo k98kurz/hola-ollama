@@ -138,7 +138,9 @@ class Session:
             if last_m.sequence:
                 self.sequence = last_m.sequence
 
-        if not self.dbsession.state:
+        if self.dbsession.state:
+            self.load_fsm_data()
+        else:
             self.state = WorkflowFSM()
             auto_save = self._create_fsm_autosave_hook()
             for transition in self.state.rules:
@@ -307,6 +309,7 @@ class Session:
             self.sequence = 0
         elif phase is None:
             self.sequence = after_sequence
+        self.reset_token_baseline(phase)
 
     def restore_messages(
             self, phase: str, messages: list[OMessage]
@@ -501,21 +504,83 @@ class Session:
         self.dbsession.config = config
         self.dbsession.save()
 
-    def set_token_baseline(self, phase: str, tokens: int) -> None:
-        """Sets the token baseline for a given phase. Used in context
-            management.
+    def set_token_baseline(
+            self, phase: str, tokens: int, sequence: int
+        ) -> None:
+        """Sets the measured token baseline for a given phase: the
+            total prompt token count measured for a request whose
+            prompt covered every persisted message up to `sequence`.
+            Used in context management.
         """
         if 'token_baselines' not in self.state.context:
             self.state.context['token_baselines'] = {}
-        self.state.context['token_baselines'][phase] = tokens
+        self.state.context['token_baselines'][phase] = {
+            'tokens': tokens, 'sequence': sequence,
+        }
         self.save_fsm_data()
 
-    def get_token_baseline(self, phase: str) -> int:
-        """Gets the token baseline for a given phase. Used in context
+    def get_token_baseline(self, phase: str) -> tuple[int, int]:
+        """Gets the measured token baseline for a given phase as a
+            `(tokens, sequence)` pair; `(0, 0)` when no baseline is
+            set. Used in context management.
+        """
+        token_baselines = self.state.context.get('token_baselines', {})
+        baseline = token_baselines.get(phase) or {}
+        return baseline.get('tokens', 0), baseline.get('sequence', 0)
+
+    def reset_token_baseline(self, phase: str | None = None) -> None:
+        """Removes the measured token baseline for a given phase, or
+            for all phases when `phase` is None, e.g. after the
+            history has been compacted or cleared. Used in context
             management.
         """
         token_baselines = self.state.context.get('token_baselines', {})
-        return token_baselines.get(phase, 0)
+        if phase is None:
+            if token_baselines:
+                token_baselines.clear()
+                self.save_fsm_data()
+        elif phase in token_baselines:
+            del token_baselines[phase]
+            self.save_fsm_data()
+
+    def track_measured_tokens(self, phase: str, measured: int) -> None:
+        """Assigns a measured prompt token count to the phase's
+            persisted messages. The first call for a phase anchors a
+            token baseline; later calls distribute the difference
+            between the measurement and the running tally across the
+            messages with no measured `tokens` yet.
+        """
+        if not measured:
+            return
+        messages = self.get_history(phase)
+        base_tokens, base_sequence = self.get_token_baseline(phase)
+        if not base_tokens:
+            latest = max((m.sequence for m in messages), default=0)
+            self.set_token_baseline(phase, measured, latest)
+            return
+        tally = base_tokens + sum(
+            m.tokens for m in messages if m.sequence > base_sequence
+        )
+        difference = measured - tally
+        unassigned = [
+            m for m in messages if m.sequence > base_sequence and not m.tokens
+        ]
+        if difference <= 0 or not unassigned:
+            return
+        total_estimated = sum(m.estimated_tokens for m in unassigned)
+        remaining = difference
+        for i, m in enumerate(unassigned):
+            if i == len(unassigned) - 1:
+                share = remaining
+            elif total_estimated:
+                share = round(difference * m.estimated_tokens / total_estimated)
+            else:
+                share = remaining // (len(unassigned) - i)
+            share = min(share, max(0, remaining))
+            remaining -= share
+            dbm = self.dbsession.messages().query().equal('id', m.id).first()
+            dbm.tokens = share
+            dbm.save()
 
     def memorize(self, key: str, value: object) -> None:
         """Memorize a key-value pair."""

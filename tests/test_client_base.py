@@ -2,6 +2,7 @@
 Tests for OpenAI-compatible BaseClient request and response mapping.
 """
 
+from pathlib import Path
 from hola.client import BaseClient, ClientConfig
 from hola.tools.types import ToolCall, ToolCallFunction
 from hola.types import (
@@ -12,8 +13,17 @@ from hola.types import (
     Role,
     ToolDefinition,
 )
+import importlib.util
 import json
 import unittest
+
+
+_scripts = Path(__file__).resolve().parent.parent / 'scripts'
+_spec = importlib.util.spec_from_file_location(
+    'fake_server', _scripts / 'fake_server.py'
+)
+fake_server = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(fake_server)
 
 
 class TestOpenAIClient(unittest.IsolatedAsyncioTestCase):
@@ -160,6 +170,80 @@ class TestOpenAIClient(unittest.IsolatedAsyncioTestCase):
         assert response.done is True
         assert response.prompt_tokens == 2
         assert response.output_tokens == 3
+
+
+class TestOpenAIClientFakeServer(unittest.IsolatedAsyncioTestCase):
+    """BaseClient against the fake server in its default llama.cpp
+        format, proving the finish/usage chunk merge over real HTTP.
+    """
+    @classmethod
+    def setUpClass(cls):
+        cls.server, cls.thread = fake_server.start_server(port=0)
+        host, port = cls.server.server_address[:2]
+        cls.url = f"http://{host}:{port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        self.client = BaseClient(ClientConfig(base_url=self.url))
+
+    async def asyncTearDown(self):
+        await self.client.close()
+
+    def make_request(self, control: str = "0,2,3,0", stream: bool = True):
+        return ChatRequest(
+            model="fake",
+            messages=[
+                Message(role=Role.SYSTEM, content=control),
+                Message(role=Role.USER, content="hi"),
+            ],
+            stream=stream,
+        )
+
+    async def test_streaming_usage_merge(self):
+        """The trailing usage chunk merges into the held-back finish
+            chunk, which carries the resolved stats.
+        """
+        chunks = [
+            c async for c in await self.client.chat(self.make_request())
+        ]
+        assert chunks[-1].done, chunks[-1]
+        assert chunks[-1].done_reason == "stop"
+        content = "".join(c.message.content for c in chunks)
+        thinking = "".join(c.message.thinking or "" for c in chunks)
+        assert content == "content " * 3, content
+        assert thinking == "thought " * 2, thinking
+        stats = chunks[-1].stats
+        assert stats.prompt_tokens > 0, stats
+        assert stats.cached_tokens == stats.prompt_tokens // 2, stats
+        assert stats.output_tokens == 5, stats
+
+    async def test_streaming_tool_call(self):
+        """Tool call deltas parse from OpenAI-style chunks, carrying
+            the fake server's call id.
+        """
+        request = self.make_request(control='0,0,1,2,fake_tool {"q": "x"}')
+        chunks = [c async for c in await self.client.chat(request)]
+        tool_calls = chunks[-1].message.tool_calls
+        assert tool_calls, chunks[-1]
+        assert tool_calls[0].function.name == "fake_tool"
+        assert tool_calls[0].function.arguments == {"q": "x"}
+        assert tool_calls[0].call_id == "call_fake_0"
+
+    async def test_nonstream_usage_parsing(self):
+        """Non-streaming responses resolve stats from the usage
+            block.
+        """
+        response = await self.client.chat(self.make_request(stream=False))
+        assert response.message.content == "content " * 3
+        assert response.message.thinking == "thought " * 2
+        stats = response.stats
+        assert stats.prompt_tokens > 0, stats
+        assert stats.cached_tokens == stats.prompt_tokens // 2, stats
+        assert stats.output_tokens == 5, stats
 
 
 if __name__ == "__main__":

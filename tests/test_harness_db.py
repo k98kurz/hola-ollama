@@ -1,10 +1,10 @@
 """
 Tests for database-backed persistence in the basic CUI harness,
-driven end-to-end by the fake Ollama server in scripts/.
+driven end-to-end by the fake inference server in scripts/.
 """
 
 from contextlib import suppress
-from hola.client import ClientConfig
+from hola.client import BaseClient, ClientConfig
 from hola.cui.basic import AGENT_PHASE, ChatHarness, Console
 from hola.cui.basic import ainput
 from hola.ollama.client import OllamaClient
@@ -50,7 +50,9 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
     """
     @classmethod
     def setUpClass(cls):
-        cls.server, cls.thread = fake_server.start_server(port=0)
+        cls.server, cls.thread = fake_server.start_server(
+            port=0, server_format="ollama"
+        )
         host, port = cls.server.server_address[:2]
         cls.url = f"http://{host}:{port}"
 
@@ -260,6 +262,137 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
         assert "nothing to compact" in out, out
         history = self.session.get_history(AGENT_PHASE)
         assert [m.is_compaction for m in history] == [False, False], history
+
+
+class TestHarnessAutocompact(unittest.IsolatedAsyncioTestCase):
+    """The autocompact trigger fires from turn and tool-call
+        boundary FSM events, driven by measured-token baselines.
+        Runs against the fake server's default llama.cpp format
+        via `BaseClient`.
+    """
+    @classmethod
+    def setUpClass(cls):
+        cls.server, cls.thread = fake_server.start_server(port=0)
+        host, port = cls.server.server_address[:2]
+        cls.url = f"http://{host}:{port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        initialize(True)
+        self.session_id = f"test_autocompact_{time.time_ns()}"
+        self.session = Session(self.session_id, portable=True)
+        self.client = BaseClient(ClientConfig(base_url=self.url))
+        self._real_stdout = ainput.stdout
+        ainput.stdout = io.StringIO()
+
+    async def asyncTearDown(self):
+        ainput.stdout = self._real_stdout
+        await self.client.close()
+        self.session.delete()
+        hola_dir = Path.cwd() / ".hola"
+        if hola_dir.exists():
+            shutil.rmtree(hola_dir)
+
+    async def test_autocompact_on_turn_boundary(self):
+        # Threshold is 0.7 * 1000 = 700 measured tokens.
+        self.session.config = {
+            'models': {'DEFAULT': TEST_MODEL},
+            'max_context': {AGENT_PHASE: 1000},
+        }
+        console = Console("you> ")
+        harness = ChatHarness(
+            self.client, TEST_MODEL, console,
+            system=NO_TOOLS_CONTROL, show_thinking=False,
+            tools=[], session=self.session,
+        )
+        worker = asyncio.create_task(harness._worker())
+        try:
+            # Turn 1: over threshold.
+            await harness.submit("word " * 2000)
+            await asyncio.wait_for(harness.queue.join(), 15)
+            out = ainput.stdout.getvalue()
+            assert "[context] history compacted" in out, out
+            recent = self.session.get_history(AGENT_PHASE)
+            assert [m.is_compaction for m in recent] == [True, False], (
+                recent
+            )
+            full = self.session.get_history(
+                AGENT_PHASE, only_since_last_compaction=False
+            )
+            assert full[0].compacted_by == recent[0].id, full
+            assert self.session.get_token_baseline(AGENT_PHASE) == (0, 0)
+
+            # Turn 2: no re-compaction; baseline re-anchors.
+            ainput.stdout = io.StringIO()
+            await harness.submit("again")
+            await asyncio.wait_for(harness.queue.join(), 15)
+            out = ainput.stdout.getvalue()
+            assert "[context] history compacted" not in out, out
+            recent = self.session.get_history(AGENT_PHASE)
+            assert [m.is_compaction for m in recent] == [
+                True, False, False, False
+            ], recent
+            base_tokens, base_sequence = self.session.get_token_baseline(
+                AGENT_PHASE
+            )
+            assert base_tokens > 0, base_tokens
+            assert base_sequence > 0, base_sequence
+        finally:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
+
+    async def test_autocompact_at_tool_boundary(self):
+        """The mid-loop compaction folds away the first assistant
+            turn, resetting the fake server's stateless turn
+            counter; tool calls resume on the compacted window.
+        """
+        self.session.config = {
+            'models': {'DEFAULT': TEST_MODEL},
+            'context_threshold': 640,
+            'context_compaction_target': {AGENT_PHASE: 10},
+        }
+        tools = [get_tool("harness_db_echo")]
+        console = Console("you> ")
+        harness = ChatHarness(
+            self.client, TEST_MODEL, console,
+            system=TOOL_CONTROL, show_thinking=False,
+            tools=tools, session=self.session,
+        )
+        worker = asyncio.create_task(harness._worker())
+        try:
+            # "word " * 500 estimates at 625 tokens, under 640.
+            await harness.submit("word " * 500)
+            await asyncio.wait_for(harness.queue.join(), 15)
+            out = ainput.stdout.getvalue()
+            assert "[context] history compacted" in out, out
+
+            recent = self.session.get_history(AGENT_PHASE)
+            assert [m.is_compaction for m in recent] == [
+                True, False, False, False, False, False, False
+            ], recent
+            assert [m.role for m in recent[1:]] == [
+                Role.TOOL, Role.ASSISTANT, Role.TOOL,
+                Role.ASSISTANT, Role.TOOL, Role.ASSISTANT,
+            ], recent
+            assert recent[2].tool_calls, recent[2].tool_calls
+            assert recent[4].tool_calls, recent[4].tool_calls
+            assert not recent[6].tool_calls, recent[6].tool_calls
+            assert recent[1].tool_name == "harness_db_echo"
+
+            full = self.session.get_history(
+                AGENT_PHASE, only_since_last_compaction=False
+            )
+            assert sum(m.is_compaction for m in full) == 1, full
+            assert full[0].compacted_by == recent[0].id, full
+        finally:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
 
 
 class TestSessionCommands(unittest.IsolatedAsyncioTestCase):

@@ -5,6 +5,7 @@ Tests for compaction logic.
 from math import ceil
 from pathlib import Path
 from time import perf_counter
+from hola.client import ClientConfig
 from hola.context import estimate_tokens, calculate_context_size
 from hola.ollama.client import OllamaClient
 from hola.session import Session
@@ -28,10 +29,19 @@ from hola.session.storage import initialize
 from hola.tools.types import ToolCall, ToolCallFunction
 from hola.types import ChatResponse, GenerateResponse, Message, Role
 import asyncio
+import importlib.util
 import json
 import shutil
 import unittest
 import packify
+
+
+_scripts = Path(__file__).resolve().parent.parent / 'scripts'
+_spec = importlib.util.spec_from_file_location(
+    'fake_server', _scripts / 'fake_server.py'
+)
+fake_server = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(fake_server)
 
 
 def _clean_hola():
@@ -82,6 +92,9 @@ ADAPTERS = [
 ]
 
 MODEL = 'granite4.1:3b'
+# <n_sleep>,<n_thinking>,<n_content>,<n_turns>,<tool> for fake_server
+COMPACT_CONTROL = '0,0,5,1,'
+DEAD_URL = 'http://127.0.0.1:1'
 
 
 class TestEstimateTokens(unittest.TestCase):
@@ -255,6 +268,40 @@ class TestCheckContextThreshold(SessionTestCase):
         }
         self.session.add_message(
             'm', 'TEST', Message(role=Role.USER, content='x' * 200)
+        )
+        assert check_context_threshold(self.session, 'TEST') is True
+
+    def test_baseline_skips_messages_before_it(self):
+        """A measured baseline replaces the estimate of everything
+            up to its sequence, so old messages do not re-trigger.
+        """
+        self.session.config = {
+            'context_threshold_ratio': 0.1,
+            'max_context': {'TEST': 100},
+        }
+        self.session.add_message(
+            'm', 'TEST', Message(role=Role.USER, content='x' * 200)
+        )
+        assert check_context_threshold(self.session, 'TEST') is True
+        sequence = self.session.get_history('TEST')[0].sequence
+        self.session.set_token_baseline('TEST', 5, sequence)
+        assert check_context_threshold(self.session, 'TEST') is False
+
+    def test_baseline_counts_messages_after(self):
+        """Messages added after the baseline sequence count on top
+            of the anchored baseline.
+        """
+        self.session.config = {
+            'context_threshold_ratio': 0.1,
+            'max_context': {'TEST': 100},
+        }
+        self.session.add_message(
+            'm', 'TEST', Message(role=Role.USER, content='x' * 200)
+        )
+        sequence = self.session.get_history('TEST')[0].sequence
+        self.session.set_token_baseline('TEST', 5, sequence)
+        self.session.add_message(
+            'm', 'TEST', Message(role=Role.USER, content='y' * 200)
         )
         assert check_context_threshold(self.session, 'TEST') is True
 
@@ -935,25 +982,33 @@ class TestAutocompactRetries(unittest.TestCase):
 
 
 class TestAutocompact(unittest.IsolatedAsyncioTestCase):
-    """Real autocompact tests using a fixture and live Ollama."""
-    def setUp(self):
-        initialize(True)
-        self.session = Session('autocompact_test', portable=True)
-        self.client = OllamaClient(timeout=600.0)
-
-    async def asyncTearDown(self):
-        await self.client.close()
-        _clean_hola()
+    """Real autocompact tests using a fixture and the fake inference
+        server. Failure-path tests use a dead-URL client instead.
+    """
+    @classmethod
+    def setUpClass(cls):
+        cls.server, cls.thread = fake_server.start_server(
+            port=0, server_format="ollama"
+        )
+        host, port = cls.server.server_address[:2]
+        cls.url = f"http://{host}:{port}"
 
     @classmethod
     def tearDownClass(cls):
-        async def _unload():
-            client = OllamaClient()
-            try:
-                await client.unload_model(MODEL)
-            finally:
-                await client.close()
-        asyncio.run(_unload())
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        initialize(True)
+        self.session = Session('autocompact_test', portable=True)
+        self.client = OllamaClient(base_url=self.url)
+        dead_config = ClientConfig(base_url=DEAD_URL, retry_delay=0.0)
+        self.dead_client = OllamaClient(config=dead_config)
+
+    async def asyncTearDown(self):
+        await self.client.close()
+        await self.dead_client.close()
+        _clean_hola()
 
     async def test_below_threshold_returns_none(self):
         self.session.add_message(
@@ -977,7 +1032,7 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
         )
         result = await autocompact(
             self.session, self.client, 'TEST', debug=True, force=True,
-            request="Test",
+            request="Test", compaction_prompt_template=COMPACT_CONTROL,
         )
         assert result is not None
         assert result.role == Role.SYSTEM, result.role
@@ -1005,7 +1060,7 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
             )
         result = await autocompact(
             self.session, self.client, 'TEST', debug=True, force=True,
-            request="Test",
+            request="Test", compaction_prompt_template=COMPACT_CONTROL,
         )
         assert result is not None
         all_history = self.session.get_history(
@@ -1079,7 +1134,7 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
         self._add_oversized_history()
         result = await autocompact(
             self.session, self.client, 'TEST', debug=True, force=True,
-            request="Test",
+            request="Test", compaction_prompt_template=COMPACT_CONTROL,
         )
         assert result is not None
         assert result.role == Role.SYSTEM, result.role
@@ -1111,8 +1166,8 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
         }
         self._add_oversized_history()
         result = await autocompact(
-            self.session, self.client, 'TEST', debug=False, force=True,
-            request="Test",
+            self.session, self.dead_client, 'TEST', debug=False,
+            force=True, request="Test",
         )
         assert result is not None
         assert result.role == Role.SYSTEM, result.role
@@ -1142,14 +1197,13 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
         load_fixture(session, COMPACTION_FIXTURE)
         config = session.config
         if fail:
-            config['models'] = {'DEFAULT': 'nonexistent-model'}
-            config['adapters'] = {'nonexistent-model': adapter_name}
             config['compaction_retry_delay'] = 0
-        else:
-            config['adapters'] = {MODEL: adapter_name}
+        config['adapters'] = {MODEL: adapter_name}
         session.config = config
         result = await autocompact(
-            session, self.client, 'EXECUTING', debug=debug, request=request,
+            session, self.dead_client if fail else self.client,
+            'EXECUTING', debug=debug, request=request,
+            compaction_prompt_template=COMPACT_CONTROL,
         )
         return session, result
 

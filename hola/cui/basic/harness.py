@@ -4,6 +4,7 @@ from .ainput import (
 from .commands import register_slash_commands, write_default_model
 from .response_fsm import ResponseFSM, ResponseEvent, ResponseState
 from collections.abc import AsyncGenerator
+from logging import getLogger
 from typing import Awaitable, Callable
 from hola.client import BaseClient
 from hola.errors import type_assert, value_assert
@@ -13,6 +14,8 @@ from hola.permissions import Permission
 from hola.prompts.adapters import (
     tool_enabled_chat_adapter, xml_workaround_chat_adapter
 )
+from hola.session.compaction import autocompact
+from hola.session.fsm import WorkflowEvent, WorkflowState
 from hola.tools.compat import process_assistant_message
 from hola.tools.core import execute_tool_call
 from hola.tools.types import ToolCall, ToolDefinition
@@ -25,6 +28,8 @@ import contextlib
 import json
 import traceback
 
+
+logger = getLogger(__name__)
 
 AGENT_PHASE = "AGENT"
 
@@ -77,6 +82,7 @@ class ChatHarness:
         if system is not None:
             self.system = system
         self.session.set_permission_hook(self._permission_hook)
+        self._register_workflow_hooks()
         self.history.extend(self.session.get_history(self.phase))
         self.use_xml = use_xml
         self.verbose = False
@@ -243,6 +249,38 @@ class ChatHarness:
         if context.get("stream_response"):
             await context["console"].write_stream("\n")
 
+    def _register_workflow_hooks(self) -> None:
+        """Register the autocompact event hook on the session's
+            workflow FSM for the turn and tool-call boundary
+            events.
+        """
+        self.session.state.add_event_hook(
+            WorkflowEvent.START_AGENT, self._autocompact_event_hook
+        )
+        self.session.state.add_event_hook(
+            WorkflowEvent.CONTINUE, self._autocompact_event_hook
+        )
+
+    async def _autocompact_event_hook(
+            self, event, fsm, data: object
+        ) -> None:
+        """Compacts the phase history when it exceeds the context
+            threshold, refreshing harness history when a new
+            compaction happened.
+        """
+        result = None
+        try:
+            result = await autocompact(
+                self.session, self.client, self.phase
+            )
+        except Exception:
+            logger.error("autocompact event hook failed", exc_info=True)
+        if result is None or result.is_compaction:
+            return
+        self.history = self.session.get_history(self.phase)
+        self.rollback_buffer.clear()
+        await self.console.write_line("[context] history compacted")
+
     async def submit(self, text: str) -> None:
         """Queue a user message for the worker. A new prompt
             invalidates any pending rollback buffer.
@@ -260,6 +298,7 @@ class ChatHarness:
         write_default_model(session, model)
         self.session = session
         session.set_permission_hook(self._permission_hook)
+        self._register_workflow_hooks()
         self.resolve_pending_approval("deny")
         self._pending_approval = None
         self.rollback_buffer.clear()
@@ -394,6 +433,10 @@ class ChatHarness:
                     )
                 break
 
+            stats = assistant.stats
+            self.session.track_measured_tokens(
+                self.phase, stats.prompt_tokens if stats else 0
+            )
             self.history.append(assistant)
             self.session.add_message(
                 self.model, self.phase, assistant
@@ -423,12 +466,20 @@ class ChatHarness:
                 )
                 self.history.append(tool_message)
 
+            await self.session.state.input(WorkflowEvent.CONTINUE)
+
         self._steer = False
 
         if i >= self.max_tool_calls:
             await self.console.write_line(
                 "[loop]: max_tool_calls reached or exceeded"
             )
+
+        next_state = WorkflowEvent.CONTINUE
+        if self.session.state.current is WorkflowState.INIT:
+            next_state = WorkflowEvent.START_AGENT
+
+        await self.session.state.input(next_state)
 
     async def _stream_response(
             self, stream: AsyncGenerator[ChatResponseChunk, None],

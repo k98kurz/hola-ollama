@@ -14,6 +14,7 @@ import packify
 
 
 if TYPE_CHECKING:
+    from flying_state_machines import AsyncFSM
     from hola.session.models import Task
 
 
@@ -46,12 +47,14 @@ class ResponseStats:
     output_duration: int | float = 0.0
     prompt_tps: float = 0.0
     output_tps: float = 0.0
+    cached_tokens: int = 0
 
     def __repr__(self) -> str:
         return (
             f"total_duration={self.total_duration:.2f} "
             f"load_duration={self.load_duration:.2f} "
             f"prompt_tokens={self.prompt_tokens} "
+            f"cached_tokens={self.cached_tokens} "
             f"prompt_duration={self.prompt_duration:.2f} "
             f"output_tokens={self.output_tokens} "
             f"output_duration={self.output_duration:.2f} "
@@ -73,6 +76,7 @@ class ResponseStats:
             self.output_duration + other.output_duration,
             self.prompt_tps or other.prompt_tps,
             self.output_tps or other.output_tps,
+            self.cached_tokens + other.cached_tokens,
         )
 
 
@@ -166,6 +170,11 @@ class SessionProtocol(Protocol):
     @property
     def config(self) -> dict[str, object]:
         """Access the session config."""
+        ...
+
+    @property
+    def state(self) -> AsyncFSM:
+        """The session's workflow FSM."""
         ...
 
     def add_message(
@@ -287,15 +296,34 @@ class SessionProtocol(Protocol):
         """Register or clear the permission hook."""
         ...
 
-    def set_token_baseline(self, phase: str, tokens: int) -> None:
-        """Sets the token baseline for a given phase. Used in context
+    def set_token_baseline(
+            self, phase: str, tokens: int, sequence: int
+        ) -> None:
+        """Sets the measured token baseline for a given phase: the
+            total prompt token count of a request whose prompt covered
+            every persisted message up to `sequence`. Used in context
             management.
         """
         ...
 
-    def get_token_baseline(self, phase: str) -> int:
-        """Gets the token baseline for a given phase. Used in context
+    def get_token_baseline(self, phase: str) -> tuple[int, int]:
+        """Gets the measured token baseline for a given phase as a
+            `(tokens, sequence)` pair; `(0, 0)` when no baseline is
+            set. Used in context management.
+        """
+        ...
+
+    def reset_token_baseline(self, phase: str | None = None) -> None:
+        """Removes the measured token baseline for a given phase, or
+            for all phases when `phase` is None. Used in context
             management.
+        """
+        ...
+
+    def track_measured_tokens(self, phase: str, measured: int) -> None:
+        """Assigns a measured prompt token count to the phase's
+            persisted messages, anchoring a token baseline on the
+            first call for the phase. Used in context management.
         """
         ...
 
@@ -382,6 +410,16 @@ class ChatResponse:
     done: bool
     stats: ResponseStats | None = None
 
+    @property
+    def prompt_tokens(self) -> int:
+        """The measured prompt token count from `stats`, or 0."""
+        return self.stats.prompt_tokens if self.stats else 0
+
+    @property
+    def output_tokens(self) -> int:
+        """The measured output token count from `stats`, or 0."""
+        return self.stats.output_tokens if self.stats else 0
+
 
 @validated_dataclass
 class ModelInfo:
@@ -418,6 +456,16 @@ class GenerateResponse:
     done: bool
     thinking: str | None = None
     stats: ResponseStats | None = None
+
+    @property
+    def prompt_tokens(self) -> int:
+        """The measured prompt token count from `stats`, or 0."""
+        return self.stats.prompt_tokens if self.stats else 0
+
+    @property
+    def output_tokens(self) -> int:
+        """The measured output token count from `stats`, or 0."""
+        return self.stats.output_tokens if self.stats else 0
 
 
 @validated_dataclass

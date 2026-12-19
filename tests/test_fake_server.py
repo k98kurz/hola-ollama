@@ -3,7 +3,10 @@ Tests for the fake Ollama inference server in scripts/fake_server.py.
 """
 
 from hola.ollama.client import OllamaClient
-from hola.types import ChatRequest, ChatResponse, Message, Role
+from hola.types import (
+    ChatRequest, ChatResponse, GenerateRequest, GenerateResponse, Message,
+    Role,
+)
 from pathlib import Path
 import importlib.util
 import time
@@ -58,7 +61,9 @@ class TestFakeServer(unittest.IsolatedAsyncioTestCase):
     """Bundle end-to-end tests against a live fake server."""
     @classmethod
     def setUpClass(cls):
-        cls.server, cls.thread = fake_server.start_server(port=0)
+        cls.server, cls.thread = fake_server.start_server(
+            port=0, server_format="ollama"
+        )
         host, port = cls.server.server_address[:2]
         cls.url = f"http://{host}:{port}"
 
@@ -176,6 +181,28 @@ class TestFakeServer(unittest.IsolatedAsyncioTestCase):
         await self.ask_stream(prompt="0.2")
         elapsed = time.monotonic() - start
         assert elapsed >= 0.2, elapsed
+
+    async def test_generate_endpoint_returns_completion(self):
+        request = GenerateRequest(
+            model="fake", prompt="do the thing", system=PROMPT,
+            stream=False,
+        )
+        response = await self.client.generate(request)
+        assert isinstance(response, GenerateResponse), response
+        assert response.response == "content " * 3, response
+        assert response.thinking == "thought " * 2, response
+        assert response.done
+        assert response.prompt_tokens > 0, response
+
+    async def test_generate_endpoint_without_system_prompt(self):
+        request = GenerateRequest(
+            model="fake", prompt="do the thing", stream=False,
+        )
+        response = await self.client.generate(request)
+        assert isinstance(response, GenerateResponse), response
+        # no control line, so TurnConfig defaults apply
+        assert response.response == "content " * 10, response
+        assert response.thinking == "thought " * 10, response
 
     async def test_empty_messages_request(self):
         await self.client.load_model("fake")

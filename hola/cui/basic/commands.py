@@ -535,8 +535,6 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         "[context [max|threshold|target {tokens}]]"
     )
     async def config(text: str):
-        if await refuse_if_busy(harness):
-            return
         parts = text.split()
         group = parts[1] if len(parts) > 1 else ''
         if group and group != 'context':
@@ -553,6 +551,8 @@ def register_slash_commands(harness: "ChatHarness") -> None:
                 or knob not in ('max', 'threshold', 'target')
             ):
             await harness.console.write_line(usage)
+            return
+        if await refuse_if_busy(harness):
             return
         try:
             tokens = int(parts[3])

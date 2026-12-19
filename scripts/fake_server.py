@@ -1,18 +1,22 @@
 """
-Fake Ollama inference server for harness testing.
-Each `POST /api/chat` request is parsed for control
-configuration in the system prompt: one CSV line of
-`n_sleep,n_thinking,n_content,n_turns,<tool>`, where
-the tool field is `name` or `name {json}`. Each turn
-sleeps `n_sleep` seconds, emits `n_thinking` "thought "
-thinking chunks, then `n_content` "content " chunks,
-then the tool call. The tool call is included for the
-first `n_turns` turns; later turns emit thinking and
-content only, so harness tool loops terminate. The
-server is stateless: the current turn is the number of
-assistant messages already in the request's messages
-array. Stdlib only; no dependencies beyond Python
-itself.
+Fake inference server for harness testing. Serves two
+response formats: OpenAI-compatible llama.cpp style by
+default (`POST /v1/chat/completions`, SSE chunks ending
+with a finish chunk, a usage chunk, and `[DONE]`), and
+Ollama style with `--ollama` (`POST /api/chat`, NDJSON
+chunks; `POST /api/generate` serves non-streamed
+completion responses). Each request is parsed for control configuration
+in the system prompt: one CSV line of
+`n_sleep,n_thinking,n_content,n_turns,<tool>`, where the
+tool field is `name` or `name {json}`. Each turn sleeps
+`n_sleep` seconds, emits `n_thinking` "thought " thinking
+chunks, then `n_content` "content " chunks, then the tool
+call. The tool call is included for the first `n_turns`
+turns; later turns emit thinking and content only, so
+harness tool loops terminate. The server is stateless:
+the current turn is the number of assistant messages
+already in the request's messages array. Stdlib only; no
+dependencies beyond Python itself.
 """
 
 from collections.abc import Callable
@@ -28,6 +32,9 @@ import time
 
 THOUGHT = "thought "
 CONTENT = "content "
+
+FORMAT_LLAMACPP = "llamacpp"
+FORMAT_OLLAMA = "ollama"
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 11435
@@ -183,6 +190,53 @@ def build_message_chunks(
              "done": False} for m in messages]
 
 
+def build_openai_usage(
+        config: TurnConfig, with_tool: bool, prompt_tokens: int
+    ) -> dict:
+    """OpenAI-style usage block for one fake turn. Half of the
+        measured prompt tokens are reported as cached.
+    """
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": (
+            config.n_thinking + config.n_content + int(with_tool)
+        ),
+        "prompt_tokens_details": {"cached_tokens": prompt_tokens // 2},
+    }
+
+
+def build_openai_message_chunks(
+        config: TurnConfig, model: str, created: str,
+        with_tool: bool
+    ) -> list[dict]:
+    """Build the ordered OpenAI-style stream chunks (excluding the
+        finish and usage chunks) for one fake turn.
+    """
+    deltas = (
+        [{"reasoning_content": THOUGHT}] * config.n_thinking
+        + [{"content": CONTENT}] * config.n_content
+    )
+    chunks = [
+        {"model": model, "created": created,
+         "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+        for delta in deltas
+    ]
+    if with_tool:
+        chunks.append({
+            "model": model, "created": created,
+            "choices": [{"index": 0, "finish_reason": None, "delta": {
+                "tool_calls": [{
+                    "index": 0, "id": "call_fake_0", "type": "function",
+                    "function": {
+                        "name": config.tool_name,
+                        "arguments": json.dumps(config.tool_arguments),
+                    },
+                }],
+            }}],
+        })
+    return chunks
+
+
 def _now() -> str:
     """UTC timestamp string in Ollama's `created_at` style."""
     return datetime.now(timezone.utc).isoformat()
@@ -195,10 +249,12 @@ class FakeServer(ThreadingHTTPServer):
     def __init__(
             self, address: tuple[str, int],
             handler: type[BaseHTTPRequestHandler],
-            verbose: bool = False
+            verbose: bool = False,
+            server_format: str = FORMAT_LLAMACPP
         ) -> None:
         super().__init__(address, handler)
         self.verbose = verbose
+        self.server_format = server_format
 
 
 class FakeHandler(BaseHTTPRequestHandler):
@@ -221,17 +277,25 @@ class FakeHandler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def do_POST(self) -> None:
-        """Route POST requests to the chat handler."""
-        if self.path == "/api/chat":
+        """Route POST requests to the chat handler for the active
+            response format, or to the generate handler in Ollama
+            mode.
+        """
+        ollama = self.server.server_format == FORMAT_OLLAMA
+        expected = "/api/chat" if ollama else "/v1/chat/completions"
+        if self.path == expected:
             self.handle_chat()
+        elif ollama and self.path == "/api/generate":
+            self.handle_generate()
         else:
             self.drain_body()
             self.send_json(404, {"error": f"unknown path {self.path}"})
 
     def handle_chat(self) -> None:
-        """Serve one fake chat turn, streamed or not. The server is
-            stateless: the turn index is the number of assistant
-            messages already present in the request.
+        """Serve one fake chat turn, streamed or not, in the
+            server's response format. The server is stateless: the
+            turn index is the number of assistant messages already
+            present in the request.
         """
         body = self.json_body()
         if body is None:
@@ -250,10 +314,19 @@ class FakeHandler(BaseHTTPRequestHandler):
             )
         if config.n_sleep > 0:
             time.sleep(config.n_sleep)
+        ollama = self.server.server_format == FORMAT_OLLAMA
         if body.get("stream", True):
-            self.stream_turn(body, config, with_tool, messages)
+            if ollama:
+                self.stream_turn(body, config, with_tool, messages)
+            else:
+                self.stream_turn_openai(body, config, with_tool, messages)
         else:
-            self.send_single_turn(body, config, with_tool, messages)
+            if ollama:
+                self.send_single_turn(body, config, with_tool, messages)
+            else:
+                self.send_single_turn_openai(
+                    body, config, with_tool, messages
+                )
 
     def stream_turn(
             self, body: dict, config: TurnConfig, with_tool: bool,
@@ -310,6 +383,109 @@ class FakeHandler(BaseHTTPRequestHandler):
             ),
         })
 
+    def handle_generate(self) -> None:
+        """Serve one non-streamed completion response, deriving the
+            turn from the `system` prompt's control line. Streaming
+            is not simulated; requests are answered as plain JSON.
+        """
+        body = self.json_body()
+        if body is None:
+            return
+        system = body.get("system") or ""
+        config = parse_turn_config(system if isinstance(system, str) else "")
+        model = body.get("model", "fake")
+        if config.n_sleep > 0:
+            time.sleep(config.n_sleep)
+        payload: dict = {
+            "model": model,
+            "created_at": _now(),
+            "response": CONTENT * config.n_content,
+            "done": True,
+            "done_reason": "stop",
+        }
+        if config.n_thinking:
+            payload["thinking"] = THOUGHT * config.n_thinking
+        payload.update(build_stats(
+            config, False,
+            _estimate_prompt_tokens([body.get("prompt") or ""]), 0
+        ))
+        self.send_json(200, payload)
+
+    def stream_turn_openai(
+            self, body: dict, config: TurnConfig, with_tool: bool,
+            messages: list
+        ) -> None:
+        """Write one turn as OpenAI-style SSE: message chunks, a
+            finish chunk, a usage chunk with empty choices, and
+            `[DONE]`.
+        """
+        model = body.get("model", "fake")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        created = _now()
+        prompt_tokens = _estimate_prompt_tokens(messages)
+        chunks = build_openai_message_chunks(
+            config, model, created, with_tool
+        )
+        chunks.append({
+            "model": model, "created": created,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        })
+        chunks.append({
+            "model": model, "created": created, "choices": [],
+            "usage": build_openai_usage(config, with_tool, prompt_tokens),
+        })
+        try:
+            for chunk in chunks:
+                self.write_sse(f"data: {json.dumps(chunk)}\n\n")
+            self.write_sse("data: [DONE]\n\n")
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def send_single_turn_openai(
+            self, body: dict, config: TurnConfig, with_tool: bool,
+            messages: list
+        ) -> None:
+        """Send one non-streaming OpenAI-style chat response."""
+        message: dict = {
+            "role": "assistant",
+            "content": CONTENT * config.n_content,
+        }
+        if config.n_thinking:
+            message["reasoning_content"] = THOUGHT * config.n_thinking
+        if with_tool:
+            message["tool_calls"] = [{
+                "id": "call_fake_0", "type": "function",
+                "function": {
+                    "name": config.tool_name,
+                    "arguments": json.dumps(config.tool_arguments),
+                },
+            }]
+        self.send_json(200, {
+            "model": body.get("model", "fake"),
+            "created": _now(),
+            "choices": [{
+                "index": 0, "message": message, "finish_reason": "stop",
+            }],
+            "usage": build_openai_usage(
+                config, with_tool, _estimate_prompt_tokens(messages)
+            ),
+        })
+
+    def write_sse(self, text: str) -> None:
+        """Write one chunk-encoded SSE payload, e.g. a `data:` line,
+            and flush.
+        """
+        data = text.encode()
+        self.wfile.write(f"{len(data):X}\r\n".encode("ascii"))
+        self.wfile.write(data)
+        self.wfile.write(b"\r\n")
+        self.wfile.flush()
+
     def write_chunk(self, payload: dict) -> None:
         """Write one HTTP chunk-encoded NDJSON line and flush. The
             newline belongs to the chunk payload; the trailing CRLF
@@ -361,13 +537,18 @@ class FakeHandler(BaseHTTPRequestHandler):
 
 def start_server(
         host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
-        verbose: bool = False,
+        verbose: bool = False, server_format: str = FORMAT_LLAMACPP,
     ) -> tuple[FakeServer, threading.Thread]:
     """Start the fake server on a daemon thread and return it with
         its thread. Pass `port=0` to bind an ephemeral port; the
-        actual port is `server.server_address[1]`.
+        actual port is `server.server_address[1]`. `server_format`
+        selects the response shape: `llamacpp` (default) or
+        `ollama`.
     """
-    server = FakeServer((host, port), FakeHandler, verbose=verbose)
+    server = FakeServer(
+        (host, port), FakeHandler, verbose=verbose,
+        server_format=server_format,
+    )
     thread = threading.Thread(
         target=server.serve_forever, name="fake-ollama", daemon=True
     )
@@ -382,11 +563,20 @@ def main() -> None:
     )
     parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument(
+        "--ollama", action="store_true",
+        help="serve Ollama-style responses instead of llama.cpp",
+    )
     args = parser.parse_args()
-    server = FakeServer((args.host, args.port), FakeHandler, verbose=True)
+    server_format = FORMAT_OLLAMA if args.ollama else FORMAT_LLAMACPP
+    server = FakeServer(
+        (args.host, args.port), FakeHandler, verbose=True,
+        server_format=server_format,
+    )
     host, port = server.server_address[:2]
-    print(f"Fake Ollama server listening on http://{host}:{port}",
-            flush=True)
+    print(f"Fake inference server listening on http://{host}:{port}",
+          flush=True)
+    print(f"Response format: {server_format}", flush=True)
     print(f"System prompt format: {PROMPT_FORMAT}", flush=True)
     try:
         server.serve_forever()

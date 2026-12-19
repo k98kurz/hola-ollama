@@ -24,6 +24,7 @@ from hola.types import (
     ChatResponseChunk,
     GenerateChunk,
     GenerateResponse,
+    ResponseStats,
 )
 import asyncio
 import json
@@ -33,6 +34,11 @@ import httpx
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
+
+
+def merge_usage_stats(finish_data: dict, usage_data: dict) -> ResponseStats:
+    """Extracts stats from `finish_data` with `usage_data` merged over it."""
+    return extract_stats({**finish_data, **usage_data}, 1000)
 
 
 class BaseClient:
@@ -313,6 +319,9 @@ class BaseClient:
             "stream": request.stream,
         }
 
+        if request.stream:
+            result["stream_options"] = {"include_usage": True}
+
         if request.tools is not None:
             result["tools"] = [
                 self._serialize_tool(tool) for tool in request.tools
@@ -399,11 +408,20 @@ class BaseClient:
         """Parse an OpenAI-compatible SSE chat stream."""
         tool_call_acc: dict[int, dict] = {}
         finished = False
+        pending: tuple[dict, ChatResponseChunk] | None = None
+        usage_data: dict | None = None
 
         async for data in self._iter_sse_data(response):
             choices = data.get("choices") or []
 
             if not choices:
+                if "usage" in data:
+                    usage_data = data
+                    if pending is not None:
+                        finish_data, finish_chunk = pending
+                        finish_chunk.stats = merge_usage_stats(finish_data, data)
+                        yield finish_chunk
+                        pending = None
                 continue
 
             choice = choices[0]
@@ -422,7 +440,7 @@ class BaseClient:
             done = finish_reason is not None
             finished = finished or done
 
-            yield ChatResponseChunk(
+            chunk = ChatResponseChunk(
                 model=data.get("model", model),
                 message=Message(
                     role=Role(delta.get("role") or "assistant"),
@@ -438,6 +456,19 @@ class BaseClient:
                 done_reason=finish_reason,
                 stats=extract_stats(data, 1000)
             )
+
+            if done:
+                # Hold finish chunk back for a trailing usage chunk.
+                if usage_data is not None:
+                    chunk.stats = merge_usage_stats(data, usage_data)
+                    yield chunk
+                else:
+                    pending = (data, chunk)
+            else:
+                yield chunk
+
+        if pending is not None:
+            yield pending[1]
 
         if not finished:
             parsed_tool_calls = (
@@ -553,16 +584,37 @@ class BaseClient:
         ) -> AsyncGenerator[GenerateChunk, None]:
         """Parse an OpenAI-compatible SSE completion stream."""
         finished = False
+        pending: tuple[dict, GenerateChunk] | None = None
+        usage_data: dict | None = None
 
         async for data in self._iter_sse_data(response):
             choices = data.get("choices") or []
 
             if not choices:
+                if "usage" in data:
+                    usage_data = data
+                    if pending is not None:
+                        finish_data, finish_chunk = pending
+                        finish_chunk.stats = merge_usage_stats(finish_data, data)
+                        yield finish_chunk
+                        pending = None
                 continue
 
             chunk = self._parse_generate_chunk(data, model)
             finished = finished or chunk.done
-            yield chunk
+
+            if chunk.done:
+                # Hold finish chunk back for a trailing usage chunk.
+                if usage_data is not None:
+                    chunk.stats = merge_usage_stats(data, usage_data)
+                    yield chunk
+                else:
+                    pending = (data, chunk)
+            else:
+                yield chunk
+
+        if pending is not None:
+            yield pending[1]
 
         if not finished:
             yield GenerateChunk(

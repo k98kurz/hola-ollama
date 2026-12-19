@@ -48,9 +48,22 @@ def _extract_stats(data: dict, time_divisor: int = 1) -> dict[str, object]:
         data,
         [
             "usage.prompt_tokens",
-            "timings.prompt_n",
             "prompt_tokens",
             "prompt_eval_count",
+        ],
+    )
+    if not result["prompt_tokens"]:
+        # llama.cpp `timings.prompt_n` counts only newly processed
+        # tokens; adding the cached count recovers the prompt total.
+        result["prompt_tokens"] = _resolve_path(
+            data, ["timings.prompt_n"]
+        ) + _resolve_path(data, ["timings.cache_n"])
+
+    result["cached_tokens"] = _resolve_path(
+        data,
+        [
+            "usage.prompt_tokens_details.cached_tokens",
+            "timings.cache_n",
         ],
     )
 
