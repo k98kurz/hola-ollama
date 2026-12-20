@@ -12,6 +12,7 @@ from hola.client.exceptions import (
     ClientRequestError,
 )
 from hola.errors import type_assert, value_assert
+from hola.logger import get_logger
 from hola.stats import extract_stats
 from hola.tools.types import ToolCall, ToolCallFunction, ToolDefinition
 from hola.types import (
@@ -28,11 +29,9 @@ from hola.types import (
 )
 import asyncio
 import json
-import logging
 import httpx
 
 
-logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 
@@ -99,7 +98,7 @@ class BaseClient:
                 return await func()
             except (httpx.ConnectError, httpx.TimeoutException) as e:
                 if attempt == retries:
-                    logger.error(
+                    get_logger().error(
                         "Request failed after %d retries: %s",
                         retries,
                         e,
@@ -108,7 +107,7 @@ class BaseClient:
                         f"Request failed after {retries} retries: {e}"
                     ) from e
 
-                logger.debug(
+                get_logger().debug(
                     "Connection error, retrying in %.1fs (retry %d/%d): %s",
                     delay,
                     attempt + 1,
@@ -119,17 +118,22 @@ class BaseClient:
                 delay *= 2
 
             except httpx.HTTPStatusError as e:
-                logger.error(
-                    "HTTP status error %s: %s",
+                try:
+                    body = e.response.text[:2000]
+                except Exception:
+                    body = ""
+                get_logger().error(
+                    "HTTP status error %s for %s: %s",
                     e.response.status_code,
-                    e,
+                    e.request.url if e.request is not None else "?",
+                    body or str(e),
                 )
                 raise self.request_error(
                     f"HTTP error {e.response.status_code}: {e}"
                 ) from e
 
             except httpx.HTTPError as e:
-                logger.error("HTTP error: %s", e)
+                get_logger().error("HTTP error: %s", e)
                 raise self.client_error(f"HTTP error: {e}") from e
 
     async def _post(self, url: str, payload: dict) -> httpx.Response:
@@ -194,7 +198,7 @@ class BaseClient:
     async def _chat_stream(
             self, request: ChatRequest
         ) -> AsyncGenerator[ChatResponseChunk, None]:
-        logger.debug("Starting chat request for model %s", request.model)
+        get_logger().debug("Starting chat request for model %s", request.model)
         payload = self._serialize_chat_request(request)
         response = await self._with_retries(
             lambda: self._send_stream(self.chat_endpoint, payload)
@@ -255,7 +259,7 @@ class BaseClient:
     async def _generate_stream(
             self, request: GenerateRequest
         ) -> AsyncGenerator[GenerateChunk, None]:
-        logger.debug("Starting generate request for model %s", request.model)
+        get_logger().debug("Starting generate request for model %s", request.model)
         payload = self._serialize_generate_request(request)
         response = await self._with_retries(
             lambda: self._send_stream(self.generate_endpoint, payload)
@@ -346,8 +350,13 @@ class BaseClient:
                 self._serialize_tool_call(tc) for tc in message.tool_calls
             ]
 
-        if message.role is Role.TOOL and message.call_id is not None:
+        if message.role is Role.TOOL:
+            value_assert(
+                message.call_id, "tool message requires a call_id"
+            )
             result["tool_call_id"] = message.call_id
+            if message.tool_name:
+                result["name"] = message.tool_name
 
         if message.role is Role.ASSISTANT and message.thinking:
             result["thinking"] = message.thinking
@@ -538,7 +547,7 @@ class BaseClient:
                 try:
                     arguments = json.loads(arguments) if arguments else {}
                 except json.JSONDecodeError:
-                    logger.warning(
+                    get_logger().warning(
                         "Could not decode tool call arguments: %s",
                         arguments,
                     )

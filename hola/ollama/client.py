@@ -11,6 +11,7 @@ from hola.ollama.exceptions import (
     OllamaModelError,
     OllamaRequestError,
 )
+from hola.logger import get_logger
 from hola.ollama.types import RunningModel
 from hola.stats import extract_stats
 from hola.tools.types import ToolCall, ToolCallFunction
@@ -27,11 +28,7 @@ from hola.types import (
     ModelMetadata,
     Role,
 )
-import logging
 import httpx
-
-
-logger = logging.getLogger(__name__)
 model_info_cache: AsyncLRUCache = AsyncLRUCache(maxsize=20)
 
 
@@ -66,7 +63,7 @@ class OllamaClient(BaseClient):
 
     async def load_model(self, model: str, keep_alive: str = "24h") -> None:
         """Explicit model load."""
-        logger.debug("Loading model %s (keep_alive: %s)", model, keep_alive)
+        get_logger().debug("Loading model %s (keep_alive: %s)", model, keep_alive)
         request_dict = {
             "model": model,
             "messages": [],
@@ -77,21 +74,21 @@ class OllamaClient(BaseClient):
             lambda: self._post(self.chat_endpoint, request_dict),
             retries=1,
         )
-        logger.info("Model %s loaded successfully", model)
+        get_logger().info("Model %s loaded successfully", model)
 
     async def unload_model(self, model: str) -> None:
         """Explicit model unload."""
-        logger.debug("Unloading model %s", model)
+        get_logger().debug("Unloading model %s", model)
         request_dict = {"model": model, "messages": [], "keep_alive": "0"}
         await self._with_retries(
             lambda: self._post(self.chat_endpoint, request_dict),
             retries=1,
         )
-        logger.info("Model %s unloaded successfully", model)
+        get_logger().info("Model %s unloaded successfully", model)
 
     async def list_models(self) -> list[ModelInfo]:
         """List available models."""
-        logger.debug("Listing available models")
+        get_logger().debug("Listing available models")
         response = await self._with_retries(lambda: self._get("/api/tags"))
         data = response.json()
 
@@ -104,12 +101,12 @@ class OllamaClient(BaseClient):
             )
             for model in data["models"]
         ]
-        logger.info("Listed %d available models", len(models))
+        get_logger().info("Listed %d available models", len(models))
         return models
 
     async def list_running_models(self) -> list[RunningModel]:
         """List currently loaded models."""
-        logger.debug("Listing running models")
+        get_logger().debug("Listing running models")
         response = await self._with_retries(lambda: self._get("/api/ps"))
         data = response.json()
 
@@ -123,7 +120,7 @@ class OllamaClient(BaseClient):
             )
             for model in data["models"]
         ]
-        logger.info("Listed %d running models", len(models))
+        get_logger().info("Listed %d running models", len(models))
         return models
 
     async def get_model_info(self, model: str) -> ModelMetadata:

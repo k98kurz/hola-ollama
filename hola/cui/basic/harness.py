@@ -9,7 +9,7 @@ from typing import Awaitable, Callable
 from hola.client import BaseClient
 from hola.errors import type_assert, value_assert
 from hola.helpers import render_tool_result
-from hola.logger import log_method_calls
+from hola.logger import get_logger, log_method_calls
 from hola.permissions import Permission
 from hola.prompts.adapters import (
     tool_enabled_chat_adapter, xml_workaround_chat_adapter
@@ -422,6 +422,7 @@ class ChatHarness:
             except asyncio.CancelledError:
                 raise
             except Exception as error:
+                get_logger().error("Chat request failed: %s", error)
                 self.history.pop()
                 self.session.clear_history(
                     phase=self.phase,
@@ -541,6 +542,7 @@ class ChatHarness:
                 if chunk.done:
                     break
         except Exception as e:
+            get_logger().error("Streaming response failed: %s", e)
             await self.console.write_stream(f"{RED}[error] {e}{RESET}\n")
             if self.verbose:
                 await self.console.write_stream(

@@ -22,7 +22,10 @@ class TestAdapters(unittest.TestCase):
             thinking="be polite", tool_calls=None,
         )
         self.sys_msg = Message(role=Role.SYSTEM, content="Be concise.")
-        self.tool_msg = Message(role=Role.TOOL, content="42")
+        self.tool_msg = Message(
+            role=Role.TOOL, content="42",
+            call_id="call_42", tool_name="test_tool",
+        )
         self.tool_def = ToolDefinition(
             name='test_tool', description='A test tool',
             parameters={'type': 'object', 'properties': {
@@ -43,6 +46,8 @@ class TestAdapters(unittest.TestCase):
         assert result.messages[1].content == "Hello"
         assert result.messages[2].role == Role.TOOL
         assert result.messages[2].content == "42"
+        assert result.messages[2].call_id == "call_42"
+        assert result.messages[2].tool_name == "test_tool"
         assert result.tools is None
 
     def test_tool_enabled_combines_system(self):
@@ -121,6 +126,8 @@ class TestAdapters(unittest.TestCase):
         assert result.messages[1].content == "Hello"
         assert result.messages[2].role == Role.TOOL
         assert result.messages[2].content == "42"
+        assert result.messages[2].call_id == "call_42"
+        assert result.messages[2].tool_name == "test_tool"
 
     def test_xml_workaround_combines_system(self):
         extra_sys = Message(role=Role.SYSTEM, content="Extra rule.")

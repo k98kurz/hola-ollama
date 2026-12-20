@@ -2,8 +2,13 @@
 Tests for OpenAI-compatible BaseClient request and response mapping.
 """
 
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from logging import ERROR
 from pathlib import Path
+from hola import logger
 from hola.client import BaseClient, ClientConfig
+from hola.client.exceptions import ClientRequestError
+from hola.prompts.adapters import tool_enabled_chat_adapter
 from hola.tools.types import ToolCall, ToolCallFunction
 from hola.types import (
     ChatRequest,
@@ -15,6 +20,10 @@ from hola.types import (
 )
 import importlib.util
 import json
+import os
+import shutil
+import tempfile
+import threading
 import unittest
 
 
@@ -51,6 +60,7 @@ class TestOpenAIClient(unittest.IsolatedAsyncioTestCase):
                     role=Role.TOOL,
                     content="result",
                     call_id=tool_call.call_id,
+                    tool_name="lookup",
                 ),
             ],
             tools=[
@@ -86,6 +96,38 @@ class TestOpenAIClient(unittest.IsolatedAsyncioTestCase):
             serialized_call["function"]["arguments"]
         ) == {"q": "x"}
         assert data["messages"][1]["tool_call_id"] == tool_call.call_id
+        assert data["messages"][1]["name"] == "lookup"
+
+    async def test_adapter_tool_result_roundtrip(self):
+        tool_call = ToolCall(
+            function=ToolCallFunction(name="lookup", arguments={"q": "x"}),
+        )
+        request = tool_enabled_chat_adapter(
+            "phase instructions",
+            [
+                Message(role=Role.USER, content="lookup x"),
+                Message(
+                    role=Role.ASSISTANT, content="",
+                    tool_calls=[tool_call],
+                ),
+                Message(
+                    role=Role.TOOL, content="result",
+                    call_id=tool_call.call_id, tool_name="lookup",
+                ),
+            ],
+            [],
+            model_name="test-model",
+        )
+        data = self.client._serialize_chat_request(request)
+        assert data["messages"][2]["tool_calls"][0]["id"] == tool_call.call_id
+        assert data["messages"][3]["tool_call_id"] == tool_call.call_id
+        assert data["messages"][3]["name"] == "lookup"
+
+    async def test_tool_message_without_call_id_raises(self):
+        with self.assertRaises(ValueError):
+            self.client._serialize_message(
+                Message(role=Role.TOOL, content="result")
+            )
 
     async def test_nonstream_chat_parsing(self):
         data = {
@@ -244,6 +286,59 @@ class TestOpenAIClientFakeServer(unittest.IsolatedAsyncioTestCase):
         assert stats.prompt_tokens > 0, stats
         assert stats.cached_tokens == stats.prompt_tokens // 2, stats
         assert stats.output_tokens == 5, stats
+
+
+class _BadRequestHandler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = b'{"error": "bad request detail"}'
+        self.send_response(400)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args): pass
+
+
+class TestHttpStatusErrorLogging(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self._tmp = tempfile.mkdtemp()
+        self._orig_cwd = os.getcwd()
+        os.chdir(self._tmp)
+        self._reset_loggers()
+        self.server = HTTPServer(("127.0.0.1", 0), _BadRequestHandler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.client = BaseClient(
+            ClientConfig(base_url=f"http://127.0.0.1:{self.server.server_port}")
+        )
+
+    def _reset_loggers(self):
+        for lg in logger._LOGGERS.values():
+            for handler in lg.handlers[:]:
+                lg.removeHandler(handler)
+                handler.close()
+        logger._LOGGERS.clear()
+        logger._ACTIVE_PORTABLE = None
+        logger._LOG_LEVEL = ERROR
+
+    async def asyncTearDown(self):
+        await self.client.close()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+        self._reset_loggers()
+        os.chdir(self._orig_cwd)
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    async def test_400_logged_to_file(self):
+        with self.assertRaises(ClientRequestError):
+            await self.client._with_retries(
+                lambda: self.client._post("/v1/chat/completions", {})
+            )
+        contents = (Path.cwd() / ".hola" / "hola.log").read_text()
+        assert "HTTP status error 400" in contents, contents
+        assert "bad request detail" in contents, contents
 
 
 if __name__ == "__main__":

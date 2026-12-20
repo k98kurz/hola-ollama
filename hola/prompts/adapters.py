@@ -57,6 +57,8 @@ def tool_enabled_chat_adapter(
         content=m.content,
         tool_calls=m.tool_calls,
         thinking=m.thinking,
+        call_id=m.call_id,
+        tool_name=m.tool_name,
     ) for m in rest]
 
     combined_messages.insert(0, Message(
@@ -101,6 +103,8 @@ def xml_workaround_chat_adapter(
         role=m.role,
         content=m.content,
         thinking=m.thinking,
+        call_id=m.call_id,
+        tool_name=m.tool_name,
     ) for m in rest]
 
     combined_messages.insert(0, Message(
