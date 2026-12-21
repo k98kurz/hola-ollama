@@ -374,21 +374,30 @@ class ChatHarness:
             threshold, refreshing harness history when a new
             compaction happened.
         """
-        await self.console.write_line("[context] threshold reached; compacting...")
-        result = None
         try:
-            result = await autocompact(
-                self.session, self.client, self.phase
+            result, error = await autocompact(
+                self.session, self.client, self.phase,
+                on_threshold=lambda: self.console.write_stream(
+                    "[context] threshold reached; compacting...\n"
+                )
             )
         except Exception:
             logger.error("autocompact event hook failed", exc_info=True)
+            await self.console.write_stream(
+                "[context] compaction error\n"
+            )
+            return
+        if error is not None:
+            logger.error("autocompact failed", exc_info=error)
+            await self.console.write_stream(
+                f"[context] compaction error: {error}\n"
+            )
         if result is None:
-            await self.console.write_line("[context] compaction skipped or failed")
             return
         self.history = self.session.get_history(self.phase)
         self.rollback_buffer.clear()
-        await self.console.write_line("[context] history compacted")
-        await self.console.write_line(result.content)
+        await self.console.write_stream("[context] history compacted\n")
+        await self.console.write_stream(result.content, done=True)
 
     async def submit(self, text: str) -> None:
         """Queue a user message for the worker. A new prompt

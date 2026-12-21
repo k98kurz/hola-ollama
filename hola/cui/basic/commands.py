@@ -527,10 +527,12 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         await harness.console.write_line("Compacting...")
         args = text[8:].strip()
         kwargs = {'request': args} if args else {}
-        result = await autocompact(
+        result, error = await autocompact(
             harness.session, harness.client, harness.phase,
             force=True, **kwargs
         )
+        if error is not None:
+            await harness.console.write_line(f"compaction error: {error}")
         if result is None:
             await harness.console.write_line("nothing to compact")
             return

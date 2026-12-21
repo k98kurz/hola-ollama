@@ -2,6 +2,7 @@
 Compaction logic for managing conversation context.
 """
 
+from collections.abc import Awaitable, Callable
 from hola.context import calculate_context_size
 from hola.errors import retry_with_backoff, type_assert, value_assert
 from hola.prompts.adapters import ADAPTERS
@@ -369,33 +370,40 @@ def _serialize_recent_user_messages(
 
 
 async def autocompact(
-        session: SessionProtocol, client: LLMClient, phase: str,
-        *, debug: bool = False, force: bool = False, **kwargs
-    ) -> Message | None:
+        session: SessionProtocol, client: LLMClient, phase: str, *,
+        debug: bool = False, force: bool = False,
+        on_threshold: Callable[[], Awaitable[None]] | None = None,
+        **kwargs
+    ) -> tuple[Message | None, Exception | None]:
     """Compact old messages for a phase, replacing them with a
         summary message. `force` skips the threshold check, e.g. for
-        compaction at a phase transition. Returns the compaction
-        message, or `None` if nothing was compacted. When `debug` is
-        True the first compaction failure is raised immediately
-        instead of being retried.
+        compaction at a phase transition. Returns a tuple of the
+        compaction message and the error, if any. The message is
+        `None` when nothing was compacted, and the error is `None`
+        when no failure occurred; a failure still produces a
+        fallback compaction message, alongside the exception. When
+        `debug` is True the first compaction failure is raised
+        immediately instead of being retried. `on_threshold` is
+        awaited when compaction is about to start, i.e. when the
+        threshold is reached or `force` is True.
     """
     if not force and not check_context_threshold(session, phase):
-        return
+        return None, None
 
     history = session.get_history(phase)
     if len(history) == 1 and history[0].is_compaction:
-        return history[0]
+        return history[0], None
     messages = get_messages_to_compact(session, phase)
     messages, tail_section = split_oversized_last_message(
         session, phase, messages
     )
     if not messages:
-        return
+        return None, None
     if  (   tail_section is None
             and len(messages) == 1
             and messages[0].is_compaction
         ):
-        return messages[0]
+        return messages[0], None
     if not kwargs.get('request'):
         request = _serialize_recent_user_messages(session, phase)
         if request:
@@ -417,6 +425,8 @@ async def autocompact(
         f"valid names: {sorted(ADAPTERS)}"
     )
     adapter = ADAPTERS[adapter_name]
+    if on_threshold is not None:
+        await on_threshold()
 
     retries = session.config.get(
         'compaction_retries', DEFAULT_COMPACTION_RETRIES
@@ -432,11 +442,13 @@ async def autocompact(
         ),
         logger=logger,
     )(compact_messages)
+    error: Exception | None = None
     try:
         response = await _compact(client, model, messages, adapter, **kwargs)
-    except Exception:
+    except Exception as e:
         if debug:
             raise
+        error = e
         response = None
 
     content = _resolve_compaction_content(response)
@@ -445,6 +457,8 @@ async def autocompact(
             'compaction failed after %d attempts; falling back to '
             'truncation message', attempts
         )
+        if error is None:
+            error = RuntimeError('compaction returned empty content')
         content = COMPACTION_FAILED_MESSAGE
     if tail_section is not None:
         content = f'{content}\n\n{tail_section}'
@@ -454,4 +468,4 @@ async def autocompact(
     session.reset_token_baseline(phase)
     return Message(
         role=Role.SYSTEM, content=content, model=model, is_compaction=True
-    )
+    ), error

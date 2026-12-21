@@ -873,7 +873,7 @@ class TestAutocompactDefaults(unittest.TestCase):
         }
         self._add_turns(1)
         with self.assertLogs('hola.session.compaction', level='WARNING'):
-            result = asyncio.run(autocompact(
+            result, error = asyncio.run(autocompact(
                 self.session, None, 'TEST', force=True, request="Test"
             ))
         assert result is not None
@@ -892,11 +892,12 @@ class TestAutocompactDefaults(unittest.TestCase):
         }
         self._add_turns(3)
         with self.assertLogs('hola.session.compaction', level='WARNING'):
-            result = asyncio.run(autocompact(
+            result, error = asyncio.run(autocompact(
                 self.session, None, 'TEST', force=True
             ))
         assert result is not None
         assert COMPACTION_FAILED_MESSAGE in result.content, result.content
+        assert isinstance(error, Exception), error
 
     def test_existing_compaction_rolls_into_new_summary(self):
         self.session.config = {
@@ -915,11 +916,12 @@ class TestAutocompactDefaults(unittest.TestCase):
                 MODEL, 'TEST', Message(role=Role.USER, content=f'msg {i}')
             )
         with self.assertLogs('hola.session.compaction', level='WARNING'):
-            result = asyncio.run(autocompact(
+            result, error = asyncio.run(autocompact(
                 self.session, None, 'TEST', force=True, request="Test"
             ))
         assert result is not None
         assert COMPACTION_FAILED_MESSAGE in result.content, result.content
+        assert isinstance(error, Exception), error
         history = self.session.get_history('TEST')
         assert len(history) == 2, history
         assert history[0].is_compaction is True, history
@@ -930,6 +932,42 @@ class TestAutocompactDefaults(unittest.TestCase):
         old = [m for m in all_history if m.content == 'old summary']
         assert len(old) == 1, all_history
         assert old[0].compacted_by == history[0].id, old[0]
+
+    def test_on_threshold_called_when_compacting(self):
+        self.session.config = {
+            'compaction_retries': 0, 'models': {'DEFAULT': MODEL},
+            'adapters': {MODEL: 'tool_enabled_chat_adapter'},
+            'context_compaction_target': {'TEST': 1},
+            'context_threshold': 1,
+        }
+        self._add_turns(1)
+        calls = 0
+        async def on_threshold() -> None:
+            nonlocal calls
+            calls += 1
+        result, error = asyncio.run(autocompact(
+            self.session, None, 'TEST', request="Test",
+            on_threshold=on_threshold,
+        ))
+        assert calls == 1, calls
+        assert result is not None
+        assert isinstance(error, Exception), error
+
+    def test_on_threshold_not_called_below_threshold(self):
+        self.session.add_message(
+            MODEL, 'TEST', Message(role=Role.USER, content='tiny')
+        )
+        calls = 0
+        async def on_threshold() -> None:
+            nonlocal calls
+            calls += 1
+        result, error = asyncio.run(autocompact(
+            self.session, None, 'TEST', request="Test",
+            on_threshold=on_threshold,
+        ))
+        assert calls == 0, calls
+        assert result is None
+        assert error is None
 
     def test_serialize_recent_user_messages(self):
         self._add_turns(7)
@@ -980,11 +1018,12 @@ class TestAutocompactRetries(unittest.TestCase):
         with self.assertLogs(
             'hola.session.compaction', level='WARNING'
         ) as cm:
-            result = asyncio.run(autocompact(
+            result, error = asyncio.run(autocompact(
                 self.session, None, 'TEST', force=True, request="Test"
             ))
         assert result is not None
         assert COMPACTION_FAILED_MESSAGE in result.content, result.content
+        assert isinstance(error, Exception), error
         warnings = [
             r.getMessage() for r in cm.records if r.levelname == 'WARNING'
         ]
@@ -1060,7 +1099,7 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
         self.session.add_message(
             MODEL, 'TEST', Message(role=Role.USER, content='tiny')
         )
-        result = await autocompact(
+        result, error = await autocompact(
             self.session, None, 'TEST', debug=True, request="Test"
         )
         assert result is None
@@ -1076,7 +1115,7 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
         self.session.add_message(
             MODEL, 'TEST', Message(role=Role.USER, content='second')
         )
-        result = await autocompact(
+        result, error = await autocompact(
             self.session, self.client, 'TEST', debug=True, force=True,
             request="Test", compaction_prompt_template=COMPACT_CONTROL,
         )
@@ -1104,7 +1143,7 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
             self.session.add_message(
                 MODEL, 'TEST', Message(role=Role.USER, content=f'number {i}')
             )
-        result = await autocompact(
+        result, error = await autocompact(
             self.session, self.client, 'TEST', debug=True, force=True,
             request="Test", compaction_prompt_template=COMPACT_CONTROL,
         )
@@ -1125,7 +1164,7 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
         ], [m.content for m in unmarked]
 
     async def test_force_with_empty_history_returns_none(self):
-        result = await autocompact(
+        result, error = await autocompact(
             self.session, self.client, 'TEST', debug=True, force=True,
             request="Test",
         )
@@ -1144,7 +1183,7 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
         self.session.insert_compaction(
             MODEL, 'TEST', 'existing summary', seqs
         )
-        result = await autocompact(
+        result, error = await autocompact(
             self.session, None, 'TEST', debug=True, force=True,
             request="Test",
         )
@@ -1178,7 +1217,7 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
     async def test_autocompact_splits_oversized_last_message(self):
         self.session.config = {'models': {'DEFAULT': MODEL}}
         self._add_oversized_history()
-        result = await autocompact(
+        result, error = await autocompact(
             self.session, self.client, 'TEST', debug=True, force=True,
             request="Test", compaction_prompt_template=COMPACT_CONTROL,
         )
@@ -1211,7 +1250,7 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
             'adapters': {'nonexistent-model': 'tool_enabled_chat_adapter'},
         }
         self._add_oversized_history()
-        result = await autocompact(
+        result, error = await autocompact(
             self.session, self.dead_client, 'TEST', debug=False,
             force=True, request="Test",
         )
@@ -1237,7 +1276,7 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
             self, adapter_name, *,
             request="Outline a new software system.",
             debug=False, fail=False,
-        ) -> tuple[Session, Message | None]:
+        ) -> tuple[Session, Message | None, Exception | None]:
         initialize(True)
         session = Session('autocompact_test', portable=True)
         load_fixture(session, COMPACTION_FIXTURE)
@@ -1246,19 +1285,21 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
             config['compaction_retry_delay'] = 0
         config['adapters'] = {MODEL: adapter_name}
         session.config = config
-        result = await autocompact(
+        result, error = await autocompact(
             session, self.dead_client if fail else self.client,
             'EXECUTING', debug=debug, request=request,
             compaction_prompt_template=COMPACT_CONTROL,
         )
-        return session, result
+        return session, result, error
 
     async def test_autocompact_basic(self):
         for name in ADAPTERS:
             with self.subTest(adapter=name):
                 try:
                     start = perf_counter()
-                    session, result = await self._run_autocompact(name, debug=True)
+                    session, result, error = await self._run_autocompact(
+                        name, debug=True
+                    )
                     end = perf_counter()
                     assert result is not None, f'{name} returned None'
                     assert result.role == Role.SYSTEM, result.role
@@ -1290,13 +1331,14 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
                 with self.assertLogs(
                     'hola.session.compaction', level='WARNING'
                 ) as cm:
-                    session, result = await self._run_autocompact(
+                    session, result, error = await self._run_autocompact(
                         name, fail=True,
                     )
                 try:
                     assert result is not None, f'{name} returned None'
                     assert result.role == Role.SYSTEM, result.role
                     assert COMPACTION_FAILED_MESSAGE in result.content
+                    assert isinstance(error, Exception), error
 
                     history = session.get_history(
                         'EXECUTING', only_since_last_compaction=True
