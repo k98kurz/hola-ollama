@@ -25,13 +25,14 @@ DEFAULT_PROMPT = f"{CYAN}you>{RESET} "
 
 async def run_chat(
         host: str, model: str | None = None, system: str | None = None,
-        api_key: str | None = None, show_thinking: bool = True,
+        api_key: str | None = None, show_thinking: bool | None = None,
         tools: list[ToolDefinition] | None = None,
         use_ollama: bool = False, use_xml: bool = False,
         global_config: bool = False, log_level: str | None = None,
         session_id: str | None = None,
         permissions: list[tuple[str, Permission]] | None = None,
-        max_context: int | None = None,
+        max_context: int | None = None, *,
+        effort: str | None = None,
     ) -> None:
     """Run the chat harness until input ends. A new session is
         created when `session_id` is `None`. `model` selects the
@@ -40,14 +41,24 @@ async def run_chat(
         resume; when omitted the stored model is kept, falling back
         to `DEFAULT_MODEL`. `system` sets the phase system prompt:
         when given it is written into the session's
-        `phase_instructions` config, overwriting any stored value on
-        resume; when omitted the stored prompt is kept. `max_context`,
-        when given, is written into the session's context
-        configuration, including when resuming an existing session.
+        `phase_instructions` config, overwriting any stored value
+        on resume; when omitted the stored prompt is kept.
+        `max_context`, when given, is written into the session's
+        context configuration, including when resuming an existing
+        session. `effort`, when given, is written into the
+        session's `harness` configuration, including when resuming
+        an existing session; when omitted the stored effort is
+        kept. `show_thinking`, when given, overrides the stored
+        `show_thinking` value; when omitted the stored value is
+        kept, defaulting to showing thinking.
     """
     value_assert(
         max_context is None or max_context > 0,
         f"max_context must be positive, got {max_context}",
+    )
+    value_assert(
+        effort is None or effort.strip() != "",
+        f"effort must be non-empty when given, got {effort!r}",
     )
     portable = not global_config
     get_logger(portable=portable)
@@ -90,7 +101,7 @@ async def run_chat(
     harness = ChatHarness(
         client, effective, console, system, show_thinking, max_tool_calls=999,
         tools=tools, session=session,
-        use_xml=use_xml,
+        use_xml=use_xml, effort=effort,
     )
     try:
         await harness.run()

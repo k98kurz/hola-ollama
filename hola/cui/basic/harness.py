@@ -39,11 +39,11 @@ class ChatHarness:
     """Sequential chat loop fed by an asynchronous input queue."""
     def __init__(
             self, client: BaseClient, model: str, console: Console,
-            system: str | None = None, show_thinking: bool = False,
+            system: str | None = None, show_thinking: bool | None = None,
             tools: list[ToolDefinition] | None = None,
             max_tool_calls: int = 999, *,
             session: SessionProtocol, use_xml: bool = False,
-            phase: str = AGENT_PHASE,
+            phase: str = AGENT_PHASE, effort: str | None = None,
         ) -> None:
         """Initialize the harness. A `system` prompt, when given, is
             written into the session config under
@@ -53,7 +53,10 @@ class ChatHarness:
             startup and every message is persisted as it is produced.
             `model` seeds `models.DEFAULT` in the session config when
             unset; the config is the single source of truth for the
-            active model.
+            active model. `show_thinking` and `effort`, when given,
+            are written into the session's `harness` configuration
+            for `phase`, overwriting any stored value; when omitted
+            the stored values are kept.
         """
         self.client = client
         self.console = console
@@ -62,7 +65,8 @@ class ChatHarness:
         self.queue: asyncio.Queue[Message] = asyncio.Queue()
         self._worker_task: asyncio.Task | None = None
         self._bg_tasks: set[asyncio.Task] = set()
-        self.show_thinking = show_thinking
+        self.session = session
+        self.phase = phase
         tools = tools or []
         type_assert(isinstance(tools, list), "tools must be list[ToolDefinition]")
         type_assert(
@@ -73,26 +77,24 @@ class ChatHarness:
         type_assert(isinstance(max_tool_calls, int), "max_tool_calls must be int")
         value_assert(max_tool_calls > 0, "max_tool_calls must be positive")
         self.max_tool_calls = max_tool_calls
-        self.session = session
-        self.phase = phase
         self._pending_approval: tuple[
             str, int, int, asyncio.Future
         ] | None = None
         write_default_model(session, model)
         if system is not None:
             self.system = system
+        if show_thinking is not None:
+            self.show_thinking = show_thinking
+        if effort is not None:
+            self.effort = effort
         self.session.set_permission_hook(self._permission_hook)
         self._register_workflow_hooks()
         self.history.extend(self.session.get_history(self.phase))
         self.use_xml = use_xml
-        self.verbose = False
         self.response_fsm = ResponseFSM()
         self._register_response_hooks()
-        self.stream_response = True
         self.slash_commands = {}
         register_slash_commands(self)
-        self.effort = None
-        self.show_stats = True
         self._steer = False
         self._processing = False
 
@@ -124,6 +126,110 @@ class ChatHarness:
         instructions[self.phase] = value
         config['phase_instructions'] = instructions
         self.session.config = config
+
+    def _harness_config(self) -> dict[str, object]:
+        """The `harness` config entry for `phase`."""
+        harness = self.session.config.get('harness', {})
+        entry = harness.get(self.phase, {}) if isinstance(harness, dict) else {}
+        return entry if isinstance(entry, dict) else {}
+
+    def _set_harness_config(self, key: str, value: object) -> None:
+        """Write `key`/`value` into the `harness` config for
+            `phase` and persist it.
+        """
+        config = self.session.config
+        raw_harness = config.get('harness', {})
+        harness = dict(raw_harness) if isinstance(raw_harness, dict) else {}
+        raw_entry = harness.get(self.phase, {})
+        entry = dict(raw_entry) if isinstance(raw_entry, dict) else {}
+        entry[key] = value
+        harness[self.phase] = entry
+        config['harness'] = harness
+        self.session.config = config
+
+    def _harness_bool(self, key: str, default: bool) -> bool:
+        """Read a boolean `harness` config value for `phase`,
+            falling back to `default` when unset.
+        """
+        value = self._harness_config().get(key, default)
+        type_assert(isinstance(value, bool), f"harness.{key} must be bool")
+        return value
+
+    @property
+    def show_thinking(self) -> bool:
+        """Whether thinking is shown, sourced from `show_thinking`
+            in the `harness` config for `phase` and defaulting to
+            True. Assigning writes the value back for `phase`.
+        """
+        return self._harness_bool('show_thinking', True)
+
+    @show_thinking.setter
+    def show_thinking(self, value: bool) -> None:
+        type_assert(isinstance(value, bool), "show_thinking must be bool")
+        self._set_harness_config('show_thinking', value)
+
+    @property
+    def stream_response(self) -> bool:
+        """Whether responses stream, sourced from `streaming` in
+            the `harness` config for `phase` and defaulting to
+            True. Assigning writes the value back for `phase`.
+        """
+        return self._harness_bool('streaming', True)
+
+    @stream_response.setter
+    def stream_response(self, value: bool) -> None:
+        type_assert(isinstance(value, bool), "stream_response must be bool")
+        self._set_harness_config('streaming', value)
+
+    @property
+    def verbose(self) -> bool:
+        """Whether verbose output is shown, sourced from `verbose`
+            in the `harness` config for `phase` and defaulting to
+            False. Assigning writes the value back for `phase`.
+        """
+        return self._harness_bool('verbose', False)
+
+    @verbose.setter
+    def verbose(self, value: bool) -> None:
+        type_assert(isinstance(value, bool), "verbose must be bool")
+        self._set_harness_config('verbose', value)
+
+    @property
+    def show_stats(self) -> bool:
+        """Whether stats are shown, sourced from `show_stats` in
+            the `harness` config for `phase` and defaulting to
+            True. Assigning writes the value back for `phase`.
+        """
+        return self._harness_bool('show_stats', True)
+
+    @show_stats.setter
+    def show_stats(self, value: bool) -> None:
+        type_assert(isinstance(value, bool), "show_stats must be bool")
+        self._set_harness_config('show_stats', value)
+
+    @property
+    def effort(self) -> str | None:
+        """The reasoning effort level, sourced from `effort` in
+            the `harness` config for `phase` and defaulting to
+            None. Assigning writes the value back for `phase`.
+        """
+        value = self._harness_config().get('effort')
+        type_assert(
+            value is None or isinstance(value, str),
+            "harness.effort must be str or None"
+        )
+        return value
+
+    @effort.setter
+    def effort(self, value: str | None) -> None:
+        type_assert(
+            value is None or isinstance(value, str),
+            "effort must be str or None"
+        )
+        value_assert(
+            value is None or value.strip() != "", "effort must be non-empty"
+        )
+        self._set_harness_config('effort', value)
 
     def slash(self, command: str, description: str = ''):
         """Decorator for registering a slash command. Calls

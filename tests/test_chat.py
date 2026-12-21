@@ -6,8 +6,9 @@ and the active session ID is printed at startup.
 
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
-from hola.cui.basic import AGENT_PHASE, ainput
+from hola.cui.basic import AGENT_PHASE, ChatHarness, Console, ainput
 from hola.cui.basic.chat import DEFAULT_MODEL, run_chat
+from hola.ollama import OllamaClient
 from hola.session import Session, list_sessions, session_exists
 from hola.session.storage import initialize
 import asyncio
@@ -72,6 +73,12 @@ class TestRunChatSessions(unittest.IsolatedAsyncioTestCase):
         ).get('DEFAULT')
         assert actual == expected, (session_id, actual)
 
+    def check_harness_config(self, session_id, expected):
+        actual = Session(session_id, portable=True).config.get(
+            'harness', {}
+        ).get(AGENT_PHASE, {})
+        assert actual == expected, (session_id, actual)
+
     async def test_omitted_id_creates_new_session(self):
         await self.call_chat()
         sessions = list_sessions(True)
@@ -125,6 +132,52 @@ class TestRunChatSessions(unittest.IsolatedAsyncioTestCase):
         out = self.out.getvalue()
         assert "aborting" in out, out
 
+    async def test_effort_written_to_new_session(self):
+        await self.call_chat(effort="high")
+        sessions = list_sessions(True)
+        assert len(sessions) == 1, sessions
+        self.check_harness_config(sessions[0], {'effort': 'high'})
+
+    async def test_effort_overwrites_on_resume(self):
+        Session("chat_test_effort", portable=True).config = {
+            'harness': {AGENT_PHASE: {'effort': 'low'}},
+        }
+        await self.call_chat(session_id="chat_test_effort", effort="high")
+        self.check_harness_config(
+            "chat_test_effort", {'effort': 'high'}
+        )
+
+    async def test_effort_kept_when_omitted(self):
+        Session("chat_test_effort_keep", portable=True).config = {
+            'harness': {AGENT_PHASE: {'effort': 'low'}},
+        }
+        await self.call_chat(session_id="chat_test_effort_keep", model=None)
+        self.check_harness_config(
+            "chat_test_effort_keep", {'effort': 'low'}
+        )
+
+    async def test_effort_must_be_nonempty(self):
+        with self.assertRaises(ValueError) as e:
+            await self.call_chat(effort="")
+        assert "non-empty" in str(e.exception), str(e.exception)
+
+    async def test_show_thinking_written_when_explicit(self):
+        await self.call_chat(show_thinking=False)
+        sessions = list_sessions(True)
+        assert len(sessions) == 1, sessions
+        self.check_harness_config(
+            sessions[0], {'show_thinking': False}
+        )
+
+    async def test_show_thinking_kept_when_omitted(self):
+        Session("chat_test_thinking", portable=True).config = {
+            'harness': {AGENT_PHASE: {'show_thinking': False}},
+        }
+        await self.call_chat(session_id="chat_test_thinking", model=None)
+        self.check_harness_config(
+            "chat_test_thinking", {'show_thinking': False}
+        )
+
     async def test_max_context_written_to_new_session(self):
         await self.call_chat(max_context=8192)
         sessions = list_sessions(True)
@@ -155,6 +208,88 @@ class TestRunChatSessions(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError) as e:
             await self.call_chat(max_context=-1)
         assert "positive" in str(e.exception), str(e.exception)
+
+
+class TestHarnessConfigPersistence(unittest.IsolatedAsyncioTestCase):
+    """Harness toggles persist in `harness[phase]` session config
+        and restore on a fresh harness or session rebind.
+    """
+
+    def setUp(self):
+        hola_dir = Path.cwd() / ".hola"
+        if hola_dir.exists():
+            shutil.rmtree(hola_dir)
+        initialize(True)
+        self.session = Session("chat_test_harness", portable=True)
+
+    async def asyncTearDown(self):
+        hola_dir = Path.cwd() / ".hola"
+        if hola_dir.exists():
+            shutil.rmtree(hola_dir)
+
+    def make_harness(self, session=None, **kwargs):
+        return ChatHarness(
+            OllamaClient(DEAD_URL), "test-model", Console("you> "),
+            session=session or self.session, **kwargs
+        )
+
+    def check_config(self, session, expected):
+        actual = Session(session.session_id, portable=True).config.get(
+            'harness', {}
+        ).get(AGENT_PHASE, {})
+        assert actual == expected, (session.session_id, actual)
+
+    def test_defaults(self):
+        harness = self.make_harness()
+        assert harness.show_thinking is True
+        assert harness.stream_response is True
+        assert harness.verbose is False
+        assert harness.show_stats is True
+        assert harness.effort is None
+
+    def test_toggles_persist_and_restore(self):
+        harness = self.make_harness(
+            show_thinking=False, effort="high"
+        )
+        harness.stream_response = False
+        harness.verbose = True
+        harness.show_stats = False
+        expected = {
+            'show_thinking': False, 'effort': 'high',
+            'streaming': False, 'verbose': True, 'show_stats': False,
+        }
+        self.check_config(self.session, expected)
+        restored = self.make_harness()
+        assert restored.show_thinking is False
+        assert restored.stream_response is False
+        assert restored.verbose is True
+        assert restored.show_stats is False
+        assert restored.effort == "high"
+
+    async def test_rebind_restores_target_config(self):
+        harness = self.make_harness(effort="high")
+        target = Session("chat_test_harness_target", portable=True)
+        target.config = {
+            'harness': {
+                AGENT_PHASE: {'effort': 'low', 'show_thinking': True},
+            },
+        }
+        await harness.rebind_session(target)
+        assert harness.effort == "low"
+        assert harness.show_thinking is True
+
+    def test_effort_must_be_nonempty(self):
+        harness = self.make_harness()
+        with self.assertRaises(ValueError) as e:
+            harness.effort = ""
+        assert "non-empty" in str(e.exception), str(e.exception)
+
+    def test_malformed_harness_config_resets(self):
+        self.session.config = {'harness': {AGENT_PHASE: None}}
+        harness = self.make_harness()
+        assert harness.effort is None
+        harness.verbose = True
+        self.check_config(self.session, {'verbose': True})
 
 
 if __name__ == "__main__":

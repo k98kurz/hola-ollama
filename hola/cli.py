@@ -200,6 +200,15 @@ def main() -> None:
         help='Disable thinking-mode display',
     )
     chat_parser.add_argument(
+        '--effort',
+        metavar='STR',
+        help=(
+            "Reasoning effort level; written to the session config, "
+            "new or existing. Stored value kept when omitted."
+        ),
+        default=None,
+    )
+    chat_parser.add_argument(
         '--tools',
         help=(
             "Tools to enable. '*' for all tools, or a comma-separated "
@@ -327,7 +336,7 @@ def main() -> None:
                 print(f"{sid} {name or ''}")
             return
         host = args.host if args.host is not None else DEFAULT_HOST
-        show_thinking = not args.no_thinking
+        show_thinking = False if args.no_thinking else None
         tools = resolve_tools_arg(args.tools)
         if args.tools is not None and tools is None:
             return
@@ -337,6 +346,8 @@ def main() -> None:
         if args.max_context is not None and args.max_context <= 0:
             print("Error: --max-context must be a positive number")
             return
+        if args.effort is not None and not args.effort.strip():
+            args.effort = None
         try:
             asyncio.run(
                 run_chat(
@@ -348,6 +359,7 @@ def main() -> None:
                     session_id=args.session,
                     permissions=permissions,
                     max_context=args.max_context,
+                    effort=args.effort,
                 )
             )
         except KeyboardInterrupt:

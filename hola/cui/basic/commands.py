@@ -97,13 +97,14 @@ def write_default_model(
 def configure_new_session(
         session: Session, model: str,
         max_context: dict[str, int] | None = None,
-        phase_instructions: dict[str, str] | None = None
+        phase_instructions: dict[str, str] | None = None,
+        harness: dict[str, object] | None = None
     ) -> None:
     """Write `models.DEFAULT` into a freshly created session's config
         so that compaction resolves the harness model, and seed
-        `max_context` and `phase_instructions` when provided.
-        Sessions loaded from the database keep their existing config
-        untouched.
+        `max_context`, `phase_instructions`, and `harness` when
+        provided. Sessions loaded from the database keep their
+        existing config untouched.
     """
     write_default_model(session, model)
     if max_context is not None:
@@ -113,6 +114,10 @@ def configure_new_session(
     if phase_instructions is not None:
         config = session.config
         config['phase_instructions'] = dict(phase_instructions)
+        session.config = config
+    if harness is not None:
+        config = session.config
+        config['harness'] = dict(harness)
         session.config = config
 
 
@@ -150,6 +155,13 @@ def _carry_phase_instructions(harness: "ChatHarness") -> dict[str, str] | None:
         replacement session inherits it.
     """
     return harness.session.config.get('phase_instructions') or None
+
+
+def _carry_harness_config(harness: "ChatHarness") -> dict[str, object] | None:
+    """Return the current session's `harness` config so a
+        replacement session inherits it.
+    """
+    return harness.session.config.get('harness') or None
 
 
 def _capture_marks(
@@ -581,7 +593,8 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         sess = create_session(portable=portable)
         configure_new_session(
             sess, harness.model, _carry_max_context(harness),
-            _carry_phase_instructions(harness)
+            _carry_phase_instructions(harness),
+            _carry_harness_config(harness)
         )
         await harness.rebind_session(sess)
         await harness.console.write_line(
@@ -643,7 +656,8 @@ def register_slash_commands(harness: "ChatHarness") -> None:
                 new = create_session(portable=portable)
                 configure_new_session(
                     new, harness.model, _carry_max_context(harness),
-                    _carry_phase_instructions(harness)
+                    _carry_phase_instructions(harness),
+                    _carry_harness_config(harness)
                 )
                 await harness.rebind_session(new)
                 await harness.console.write_line(
@@ -673,7 +687,8 @@ def register_slash_commands(harness: "ChatHarness") -> None:
             if not existed:
                 configure_new_session(
                     new, harness.model, _carry_max_context(harness),
-                    _carry_phase_instructions(harness)
+                    _carry_phase_instructions(harness),
+                    _carry_harness_config(harness)
                 )
             await harness.rebind_session(new)
             await harness.console.write_line(f"switched to session {target}")
