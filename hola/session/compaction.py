@@ -392,7 +392,7 @@ async def autocompact(
 
     history = session.get_history(phase)
     if len(history) == 1 and history[0].is_compaction:
-        return history[0], None
+        return None, None
     messages = get_messages_to_compact(session, phase)
     messages, tail_section = split_oversized_last_message(
         session, phase, messages
@@ -403,7 +403,7 @@ async def autocompact(
             and len(messages) == 1
             and messages[0].is_compaction
         ):
-        return messages[0], None
+        return None, None
     if not kwargs.get('request'):
         request = _serialize_recent_user_messages(session, phase)
         if request:

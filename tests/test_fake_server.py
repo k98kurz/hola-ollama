@@ -148,6 +148,7 @@ class TestFakeServer(unittest.IsolatedAsyncioTestCase):
                     role=Role.TOOL,
                     content="tool result",
                     tool_name="fake_tool",
+                    call_id=tool_calls[0].call_id,
                 ))
             else:
                 assert tool_calls == []
@@ -172,6 +173,7 @@ class TestFakeServer(unittest.IsolatedAsyncioTestCase):
                     role=Role.TOOL,
                     content="tool result",
                     tool_name="fake_tool",
+                    call_id=response.message.tool_calls[0].call_id,
                 ))
             else:
                 assert response.message.tool_calls is None

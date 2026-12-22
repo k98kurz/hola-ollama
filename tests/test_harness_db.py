@@ -232,7 +232,7 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
         ainput.stdout = io.StringIO()
         await harness.handle_slash_command("/compact")
         out = ainput.stdout.getvalue()
-        assert "nothing new to compact" in out, out
+        assert "nothing to compact" in out, out
 
     async def test_compact_command_with_context(self):
         self.session.config = {

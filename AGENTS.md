@@ -16,6 +16,7 @@ source venv/bin/activate  # REQUIRED before ALL Python commands
 - NEVER, under ANY CIRCUMSTANCES, run `git checkout` on a file. NEVER.
 - NEVER, under ANY CIRCUMSTANCES, run `git stash`. NEVER.
 - NEVER, under ANY CIRCUMSTANCES, run `git reset` or `git reset --hard`. NEVER.
+- Do not emit a large `export CI=true ...` nonsense prefix before commands.
 
 # Testing & Building Convention
 
@@ -45,6 +46,7 @@ source venv/bin/activate  # REQUIRED before ALL Python commands
 - Use `assert` statements where possible in tests, not `self.assertX`
   - Exception: use `with self.assertRaises(SomeErrorClass) as e:` when testing errors
   - Pass context for debugging, e.g. `assert "text" in some_str, some_str`
+- When running tests, DO NOT use `2>&1 | tail -5`. Look at the whole, normal output.
 - Do NOT worry about backwards compatibility. This project is an early alpha. Just
   make the changes.
 - Do NOT waste time calling bash or python just to print out summaries.
@@ -67,6 +69,8 @@ source venv/bin/activate  # REQUIRED before ALL Python commands
   test classes should bundle related test methods together.
 - Tries ALWAYS equals retries + 1.
 - Do NOT make unauthorized edits to tickets. Update ONLY the ticket status.
+- When you add or delete a test, update the test count in readme.md; use
+  `scripts/count_tests.py`
 
 ## Tool Construction Rules
 

@@ -254,12 +254,14 @@ class ChatHarness:
     async def handle_slash_command(self, text: str) -> bool | None:
         command = text.split()[0]
         if command not in self.slash_commands:
-            await self.console.write_line(f"unrecognized slash command: {command}\n")
+            await self.console.write_stream(
+                f"unrecognized slash command: {command}\n" + "\n"
+            )
             return
         res = self.slash_commands[command][0](text)
         if asyncio.iscoroutine(res):
             res = await res
-        await self.console.write_line("")
+        await self.console.write_stream("\n")
         return res
 
     def resolve_pending_approval(self, decision: str) -> bool:

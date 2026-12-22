@@ -37,12 +37,13 @@ FORMAT_LLAMACPP = "llamacpp"
 FORMAT_OLLAMA = "ollama"
 
 DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 11435
+DEFAULT_PORT = 12345
 
 DEFAULT_N_SLEEP = 1.0
 DEFAULT_N_THINKING = 10
 DEFAULT_N_CONTENT = 10
 DEFAULT_N_TURNS = 3
+TIME_BETWEEN_CHUNKS = 0.05
 
 PROMPT_FORMAT = "<n_sleep>,<n_thinking>,<n_content>,<n_turns>,<tool>"
 
@@ -343,6 +344,7 @@ class FakeHandler(BaseHTTPRequestHandler):
         chunks = build_message_chunks(config, model, created_at, with_tool)
         try:
             for chunk in chunks:
+                time.sleep(TIME_BETWEEN_CHUNKS)
                 self.write_chunk(chunk)
             eval_duration = time.perf_counter_ns() - start
             prompt_eval_count = _estimate_prompt_tokens(messages)
@@ -439,6 +441,7 @@ class FakeHandler(BaseHTTPRequestHandler):
         })
         try:
             for chunk in chunks:
+                time.sleep(TIME_BETWEEN_CHUNKS)
                 self.write_sse(f"data: {json.dumps(chunk)}\n\n")
             self.write_sse("data: [DONE]\n\n")
             self.wfile.write(b"0\r\n\r\n")
@@ -550,7 +553,7 @@ def start_server(
         server_format=server_format,
     )
     thread = threading.Thread(
-        target=server.serve_forever, name="fake-ollama", daemon=True
+        target=server.serve_forever, name="fake-inference-server", daemon=True
     )
     thread.start()
     return server, thread

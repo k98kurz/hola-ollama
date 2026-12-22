@@ -139,7 +139,7 @@ async def refuse_if_busy(harness: "ChatHarness") -> bool:
     """
     if not harness._processing:
         return False
-    await harness.console.write_line("cannot while the agent is running")
+    await harness.console.write_stream("cannot while the agent is running" + "\n")
     return True
 
 
@@ -204,7 +204,7 @@ async def _show_context_config(harness: "ChatHarness") -> None:
         f'target: {target:g}',
         f'context: {size} tokens{over}',
     ]:
-        await harness.console.write_line(line)
+        await harness.console.write_stream(line + "\n")
 
 
 def register_slash_commands(harness: "ChatHarness") -> None:
@@ -221,8 +221,8 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         parts = text.split()
         scope = parts[1] if len(parts) > 1 else "all"
         if len(parts) > 2 or scope not in ("all", "turn", "tool"):
-            await harness.console.write_line(
-                "usage: /cancel [all|turn|tool]"
+            await harness.console.write_stream(
+                "usage: /cancel [all|turn|tool]" + "\n"
             )
             return
         if scope in ("all", "turn"):
@@ -239,22 +239,22 @@ def register_slash_commands(harness: "ChatHarness") -> None:
     async def allow(text: str):
         parts = text.split()
         if len(parts) > 2 or (len(parts) == 2 and parts[1] != "once"):
-            await harness.console.write_line("usage: /allow [once]")
+            await harness.console.write_stream("usage: /allow [once]" + "\n")
             return
         decision = "allow_once" if len(parts) == 2 else "allow"
         if not harness.resolve_pending_approval(decision):
-            await harness.console.write_line(
-                "no pending permission request"
+            await harness.console.write_stream(
+                "no pending permission request" + "\n"
             )
 
     @harness.slash("deny", "deny a pending permission request")
     async def deny(text: str):
         if len(text.split()) > 1:
-            await harness.console.write_line("usage: /deny")
+            await harness.console.write_stream("usage: /deny" + "\n")
             return
         if not harness.resolve_pending_approval("deny"):
-            await harness.console.write_line(
-                "no pending permission request"
+            await harness.console.write_stream(
+                "no pending permission request" + "\n"
             )
 
     @harness.slash(
@@ -273,8 +273,8 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         if sub == "list":
             perms = harness.session.file_permissions
             if not perms:
-                await harness.console.write_line(
-                    "no permissions configured"
+                await harness.console.write_stream(
+                    "no permissions configured" + "\n"
                 )
             for path, modes in perms.items():
                 mode = "".join(
@@ -282,44 +282,44 @@ def register_slash_commands(harness: "ChatHarness") -> None:
                         ("r", "read"), ("w", "write"), ("x", "execute")
                     ) if modes[key]
                 )
-                await harness.console.write_line(f"  {mode or '-'} {path}")
-            await harness.console.write_line(
-                "defaults: temp rwx, cwd r, elsewhere none"
+                await harness.console.write_stream(f"  {mode or '-'} {path}" + "\n")
+            await harness.console.write_stream(
+                "defaults: temp rwx, cwd r, elsewhere none" + "\n"
             )
             return
         if sub == "grant":
             head, sep, mode = rest.rpartition(' ')
             path_str = strip_quotes(head.strip())
             if not sep or not path_str:
-                await harness.console.write_line(
-                    "usage: /perm grant <path> <mode>"
+                await harness.console.write_stream(
+                    "usage: /perm grant <path> <mode>" + "\n"
                 )
                 return
             value = parse_mode(mode)
             if value is None:
-                await harness.console.write_line(
-                    "invalid mode: use rwx letters or 0-7"
+                await harness.console.write_stream(
+                    "invalid mode: use rwx letters or 0-7" + "\n"
                 )
                 return
             target = resolve_target(path_str, harness.session.cwd)
             harness.session.set_permission(str(target), Permission(value))
-            await harness.console.write_line(f"granted {value} on {target}")
+            await harness.console.write_stream(f"granted {value} on {target}" + "\n")
             return
         if sub == "rm":
             path_str = strip_quotes(rest)
             if not path_str:
-                await harness.console.write_line("usage: /perm rm <path>")
+                await harness.console.write_stream("usage: /perm rm <path>" + "\n")
                 return
             target = resolve_target(path_str, harness.session.cwd)
             if harness.session.remove_permission(str(target)):
-                await harness.console.write_line(f"removed {target}")
+                await harness.console.write_stream(f"removed {target}" + "\n")
             else:
-                await harness.console.write_line(
-                    f"no permission entry for {target}"
+                await harness.console.write_stream(
+                    f"no permission entry for {target}" + "\n"
                 )
             return
-        await harness.console.write_line(
-            "usage: /perm [list|grant <path> <mode>|rm <path>]"
+        await harness.console.write_stream(
+            "usage: /perm [list|grant <path> <mode>|rm <path>]" + "\n"
         )
 
     @harness.slash(
@@ -338,24 +338,26 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         if len(parts) == 2:
             flag = parts[1]
             if flag in settings:
-                await harness.console.write_line(f"{flag}: {settings[flag]}")
+                await harness.console.write_stream(
+                    f"{flag}: {settings[flag]}" + "\n"
+                )
             return
         for k,v in settings.items():
-            await harness.console.write_line(f"{k}: {v}")
+            await harness.console.write_stream(f"{k}: {v}" + "\n")
 
     @harness.slash("stream", "toggle response streaming")
     async def toggle_streaming(_: str):
         harness.stream_response = not harness.stream_response
-        await harness.console.write_line(
+        await harness.console.write_stream(
             "Response streaming enabled" if harness.stream_response else
-            "Response streaming disabled"
+            "Response streaming disabled" + "\n"
         )
 
     @harness.slash("thinking", "toggle show thinking")
     async def toggle_thinking(_: str):
         harness.show_thinking = not harness.show_thinking
-        await harness.console.write_line(
-            "Thinking shown" if harness.show_thinking else "Thinking hidden"
+        await harness.console.write_stream(
+            "Thinking shown" if harness.show_thinking else "Thinking hidden" + "\n"
         )
 
     @harness.slash("system", "change or view the system prompt")
@@ -363,14 +365,16 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         text = text[7:].strip()
         if text:
             harness.system = text
-        await harness.console.write_line(f"System prompt: {harness.system}")
+        await harness.console.write_stream(f"System prompt: {harness.system}" + "\n")
 
     @harness.slash("effort", "view or change the reasoning effort level")
     async def effort(text: str):
         text = text[7:].strip()
         if text:
             harness.effort = text
-        await harness.console.write_line(f"Reasoning effort: {harness.effort}")
+        await harness.console.write_stream(
+            f"Reasoning effort: {harness.effort}" + "\n"
+        )
 
     @harness.slash("noeffort", "unset the reasoning effort")
     def noeffort(_: str):
@@ -379,8 +383,8 @@ def register_slash_commands(harness: "ChatHarness") -> None:
     @harness.slash("stats", "toggle show stats")
     async def stats(_: str):
         harness.show_stats = not harness.show_stats
-        await harness.console.write_line(
-            "Stats shown" if harness.show_stats else "Stats hidden"
+        await harness.console.write_stream(
+            "Stats shown" if harness.show_stats else "Stats hidden" + "\n"
         )
 
     @harness.slash("rollback", "rollback the message history one turn")
@@ -388,7 +392,7 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         if await refuse_if_busy(harness):
             return
         if not harness.history:
-            await harness.console.write_line("nothing to roll back")
+            await harness.console.write_stream("nothing to roll back" + "\n")
             return
         history = harness.history
         session = harness.session
@@ -408,10 +412,10 @@ def register_slash_commands(harness: "ChatHarness") -> None:
                 session.clear_compacted_marks(compaction_id)
             harness.history = history[:rollback_to]
             if rollback_to:
-                await harness.console.write_line("rolled back one turn")
+                await harness.console.write_stream("rolled back one turn" + "\n")
             else:
-                await harness.console.write_line(
-                    "roll back cleared history"
+                await harness.console.write_stream(
+                    "roll back cleared history" + "\n"
                 )
             return
         if history[0].is_compaction:
@@ -427,9 +431,9 @@ def register_slash_commands(harness: "ChatHarness") -> None:
                 session.clear_compacted_marks(compaction_id)
             harness.history = session.get_history(harness.phase)
             restored = sum(1 for m in harness.history if not m.is_compaction)
-            await harness.console.write_line(
+            await harness.console.write_stream(
                 f"rolled back past compaction; "
-                f"{restored} messages restored"
+                f"{restored} messages restored" + "\n"
             )
             return
         removed = list(history)
@@ -439,7 +443,7 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         for compaction_id in marks:
             session.clear_compacted_marks(compaction_id)
         harness.history = []
-        await harness.console.write_line("roll back cleared history")
+        await harness.console.write_stream("roll back cleared history" + "\n")
 
     @harness.slash(
         "rollforward", "reapply the messages removed by the last rollback"
@@ -448,7 +452,7 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         if await refuse_if_busy(harness):
             return
         if not harness.rollback_buffer:
-            await harness.console.write_line("nothing to roll forward")
+            await harness.console.write_stream("nothing to roll forward" + "\n")
             return
         entry = harness.rollback_buffer[-1]
         harness.session.restore_messages(harness.phase, entry.messages)
@@ -458,8 +462,8 @@ def register_slash_commands(harness: "ChatHarness") -> None:
             )
         harness.rollback_buffer.pop()
         harness.history = harness.session.get_history(harness.phase)
-        await harness.console.write_line(
-            f"rolled forward {len(entry.messages)} messages"
+        await harness.console.write_stream(
+            f"rolled forward {len(entry.messages)} messages" + "\n"
         )
 
     @harness.slash("reprint", "reprint message history")
@@ -491,8 +495,8 @@ def register_slash_commands(harness: "ChatHarness") -> None:
                     )
                 except Exception as e:
                     result = e
-                await harness.console.write_line(
-                    render_tool_result(result)
+                await harness.console.write_stream(
+                    render_tool_result(result) + "\n"
                 )
 
             task = asyncio.create_task(run_tool())
@@ -507,7 +511,7 @@ def register_slash_commands(harness: "ChatHarness") -> None:
                 for k, v in t.parameters['properties'].items()
             }
             lines.append(f"{t.name}: {json.dumps(params, indent=1)}")
-        await harness.console.write_line("\n".join(lines))
+        await harness.console.write_stream("\n".join(lines) + "\n")
 
     @harness.slash("clear", "clear the current session's history")
     async def clear(_: str):
@@ -516,7 +520,7 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         harness.history.clear()
         harness.rollback_buffer.clear()
         harness.session.clear_history(phase=harness.phase)
-        await harness.console.write_line("Session history cleared")
+        await harness.console.write_stream("Session history cleared" + "\n")
 
     @harness.slash(
         "compact", "compact history into a summary: /compact [context]"
@@ -524,7 +528,7 @@ def register_slash_commands(harness: "ChatHarness") -> None:
     async def compact(text: str):
         if await refuse_if_busy(harness):
             return
-        await harness.console.write_line("Compacting...")
+        await harness.console.write_stream("Compacting..." + "\n")
         args = text[8:].strip()
         kwargs = {'request': args} if args else {}
         result, error = await autocompact(
@@ -532,14 +536,14 @@ def register_slash_commands(harness: "ChatHarness") -> None:
             force=True, **kwargs
         )
         if error is not None:
-            await harness.console.write_line(f"compaction error: {error}")
+            await harness.console.write_stream(f"compaction error: {error}" + "\n")
         if result is None:
-            await harness.console.write_line("nothing to compact")
+            await harness.console.write_stream("nothing to compact" + "\n")
             return
         harness.history = harness.session.get_history(harness.phase)
         harness.rollback_buffer.clear()
-        await harness.console.write_line("History compacted:")
-        await harness.console.write_line(result.content)
+        await harness.console.write_stream("History compacted:" + "\n")
+        await harness.console.write_stream(result.content + "\n")
 
     @harness.slash(
         "config", "show or set session config: /config "
@@ -549,8 +553,8 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         parts = text.split()
         group = parts[1] if len(parts) > 1 else ''
         if group and group != 'context':
-            await harness.console.write_line(
-                "unknown config group; available: context"
+            await harness.console.write_stream(
+                "unknown config group; available: context" + "\n"
             )
             return
         if len(parts) <= 2:
@@ -561,17 +565,17 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         if  (   len(parts) != 4
                 or knob not in ('max', 'threshold', 'target')
             ):
-            await harness.console.write_line(usage)
+            await harness.console.write_stream(usage + "\n")
             return
         if await refuse_if_busy(harness):
             return
         try:
             tokens = int(parts[3])
         except ValueError:
-            await harness.console.write_line("tokens must be a number")
+            await harness.console.write_stream("tokens must be a number" + "\n")
             return
         if tokens <= 0:
-            await harness.console.write_line("tokens must be positive")
+            await harness.console.write_stream("tokens must be positive" + "\n")
             return
         config = harness.session.config
         if knob == 'max':
@@ -599,8 +603,8 @@ def register_slash_commands(harness: "ChatHarness") -> None:
             _carry_harness_config(harness)
         )
         await harness.rebind_session(sess)
-        await harness.console.write_line(
-            f"started new session {sess.session_id}"
+        await harness.console.write_stream(
+            f"started new session {sess.session_id}" + "\n"
         )
 
     @harness.slash(
@@ -617,41 +621,41 @@ def register_slash_commands(harness: "ChatHarness") -> None:
             return
         if not sub:
             pairs = list_sessions_with_names(portable)
-            await harness.console.write_line(
-                f"current: {harness.session.session_id}"
+            await harness.console.write_stream(
+                f"current: {harness.session.session_id}" + "\n"
             )
-            await harness.console.write_line(f"sessions: {len(pairs)}")
-            await harness.console.write_line("recent:")
+            await harness.console.write_stream(f"sessions: {len(pairs)}" + "\n")
+            await harness.console.write_stream("recent:" + "\n")
             for sid, name in sorted(pairs)[-5:]:
-                await harness.console.write_line(f"  {sid} {name or ''}")
+                await harness.console.write_stream(f"  {sid} {name or ''}" + "\n")
             return
         if sub == "list":
             pairs = list_sessions_with_names(portable)
             if not pairs:
-                await harness.console.write_line("no sessions")
+                await harness.console.write_stream("no sessions" + "\n")
                 return
             for sid, name in sorted(pairs):
-                await harness.console.write_line(f"  {sid} {name or ''}")
+                await harness.console.write_stream(f"  {sid} {name or ''}" + "\n")
             return
         if sub == "name":
             if len(parts) == 2:
-                await harness.console.write_line(
-                    f"name: {harness.session.name or ''}"
+                await harness.console.write_stream(
+                    f"name: {harness.session.name or ''}" + "\n"
                 )
                 return
             harness.session.name = parts[2]
-            await harness.console.write_line(f"name set to {parts[2]}")
+            await harness.console.write_stream(f"name set to {parts[2]}" + "\n")
             return
         if sub == "rm":
             if len(parts) < 3:
-                await harness.console.write_line("usage: /session rm {id}")
+                await harness.console.write_stream("usage: /session rm {id}" + "\n")
                 return
             target = parts[2]
             try:
                 delete_session(target, portable)
             except SessionNotFoundError:
-                await harness.console.write_line(
-                    f"session '{target}' not found"
+                await harness.console.write_stream(
+                    f"session '{target}' not found" + "\n"
                 )
                 return
             if target == harness.session.session_id:
@@ -662,23 +666,23 @@ def register_slash_commands(harness: "ChatHarness") -> None:
                     _carry_harness_config(harness)
                 )
                 await harness.rebind_session(new)
-                await harness.console.write_line(
+                await harness.console.write_stream(
                     f"deleted {target}; started new session "
-                    f"{new.session_id}"
+                    f"{new.session_id}" + "\n"
                 )
             else:
-                await harness.console.write_line(f"deleted {target}")
+                await harness.console.write_stream(f"deleted {target}" + "\n")
             return
         if sub == "switch":
             if len(parts) < 3:
-                await harness.console.write_line(
-                    "usage: /session switch {id}"
+                await harness.console.write_stream(
+                    "usage: /session switch {id}" + "\n"
                 )
                 return
             target = parts[2]
             if target == harness.session.session_id:
-                await harness.console.write_line(
-                    f"already on session {target}"
+                await harness.console.write_stream(
+                    f"already on session {target}" + "\n"
                 )
                 return
             existed = session_exists(target, portable)
@@ -693,10 +697,12 @@ def register_slash_commands(harness: "ChatHarness") -> None:
                     _carry_harness_config(harness)
                 )
             await harness.rebind_session(new)
-            await harness.console.write_line(f"switched to session {target}")
+            await harness.console.write_stream(
+                f"switched to session {target}" + "\n"
+            )
             return
-        await harness.console.write_line(
-            "usage: /session [list|name [str]|rm {id}|switch {id}]"
+        await harness.console.write_stream(
+            "usage: /session [list|name [str]|rm {id}|switch {id}]" + "\n"
         )
 
     @harness.slash("block", "enter block input mode")
@@ -706,8 +712,8 @@ def register_slash_commands(harness: "ChatHarness") -> None:
     @harness.slash("verbose", "toggle verbose output (tool call results)")
     async def toggle_verbose(_: str):
         harness.verbose = not harness.verbose
-        await harness.console.write_line(
-            "Verbose enabled" if harness.verbose else "Verbose disabled"
+        await harness.console.write_stream(
+            "Verbose enabled" if harness.verbose else "Verbose disabled" + "\n"
         )
 
     @harness.slash(
@@ -718,7 +724,7 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         parts = text.split()
         if len(parts) == 1:
             name = getLevelName(get_log_level())
-            await harness.console.write_line(f"Log level: {name}")
+            await harness.console.write_stream(f"Log level: {name}" + "\n")
             return
         elif len(parts) == 2:
             try:
@@ -726,12 +732,12 @@ def register_slash_commands(harness: "ChatHarness") -> None:
             except ValueError:
                 pass
             else:
-                await harness.console.write_line(
-                    f"Log level set to {parts[1].upper()}"
+                await harness.console.write_stream(
+                    f"Log level set to {parts[1].upper()}" + "\n"
                 )
                 return
-        await harness.console.write_line(
-            "Usage: /log [debug|info|warning|error|critical]"
+        await harness.console.write_stream(
+            "Usage: /log [debug|info|warning|error|critical]" + "\n"
         )
 
     @harness.slash("steer", "interject during tool loops")
@@ -747,17 +753,17 @@ def register_slash_commands(harness: "ChatHarness") -> None:
                 harness.queue._queue.appendleft(
                     Message(role=Role.USER, content=msg)
                 )
-            await harness.console.write_line(f"steered: {msg}")
+            await harness.console.write_stream(f"steered: {msg}" + "\n")
         harness._steer = True
 
     @harness.slash("queue", "show queued prompts")
     async def show_queue(_: str):
         items = list(harness.queue._queue)
         if not items:
-            await harness.console.write_line("queue is empty")
+            await harness.console.write_stream("queue is empty" + "\n")
             return
         for i, msg in enumerate(items, 1):
-            await harness.console.write_line(f"{i}: {msg.content}")
+            await harness.console.write_stream(f"{i}: {msg.content}" + "\n")
 
     @harness.slash("nvm", "remove a queued prompt and cancel steering")
     @harness.slash("nevermind", "remove a queued prompt and cancel steering")
@@ -765,26 +771,26 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         harness._steer = False
         items = harness.queue._queue
         if not items:
-            await harness.console.write_line("queue is empty")
+            await harness.console.write_stream("queue is empty" + "\n")
             return
         parts = text.split()
         if len(parts) < 2:
             removed = items.pop()
-            await harness.console.write_line(
-                f"removed queued prompt: {removed.content}"
+            await harness.console.write_stream(
+                f"removed queued prompt: {removed.content}" + "\n"
             )
             return
         try:
             idx = int(parts[1])
         except ValueError:
-            await harness.console.write_line("index must be a number")
+            await harness.console.write_stream("index must be a number" + "\n")
             return
         if idx < 1 or idx > len(items):
-            await harness.console.write_line("invalid index")
+            await harness.console.write_stream("invalid index" + "\n")
             return
         del items[idx - 1]
-        await harness.console.write_line(
-            f"removed queued prompt {idx}"
+        await harness.console.write_stream(
+            f"removed queued prompt {idx}" + "\n"
         )
 
     @harness.slash("help", "show slash command help")
@@ -799,7 +805,7 @@ def register_slash_commands(harness: "ChatHarness") -> None:
             cmd = parts[1]
             cmd = f"/{cmd}" if cmd[0] != "/" else cmd
             if cmd in commands:
-                await harness.console.write_line(f"{cmd}: {commands[cmd]}")
+                await harness.console.write_stream(f"{cmd}: {commands[cmd]}" + "\n")
             return
         for k,v in commands.items():
-            await harness.console.write_line(f"{k}: {v}")
+            await harness.console.write_stream(f"{k}: {v}" + "\n")

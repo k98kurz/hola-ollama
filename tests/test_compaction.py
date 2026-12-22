@@ -1170,7 +1170,7 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
         )
         assert result is None
 
-    async def test_force_returns_existing_compaction_when_only_message(self):
+    async def test_force_returns_none_when_only_compaction(self):
         self.session.config = {'models': {'DEFAULT': MODEL}}
         self.session.add_message(
             MODEL, 'TEST', Message(role=Role.USER, content='original')
@@ -1187,9 +1187,40 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
             self.session, None, 'TEST', debug=True, force=True,
             request="Test",
         )
-        assert result is not None
-        assert result.is_compaction is True
-        assert result.content == 'existing summary'
+        assert result is None, result
+        assert error is None, error
+        all_history = self.session.get_history(
+            'TEST', only_since_last_compaction=False
+        )
+        compactions = [m for m in all_history if m.is_compaction]
+        assert len(compactions) == 1, len(compactions)
+
+    async def test_force_returns_none_when_only_candidate_is_compaction(
+            self):
+        self.session.config = {
+            'models': {'DEFAULT': MODEL},
+            'context_compaction_target': {'TEST': 1},
+        }
+        self.session.add_message(
+            MODEL, 'TEST', Message(role=Role.USER, content='original')
+        )
+        seqs = [
+            m.sequence for m in self.session.get_history(
+                'TEST', only_since_last_compaction=False
+            )
+        ]
+        self.session.insert_compaction(
+            MODEL, 'TEST', 'existing summary', seqs
+        )
+        self.session.add_message(
+            MODEL, 'TEST', Message(role=Role.USER, content='retained')
+        )
+        result, error = await autocompact(
+            self.session, None, 'TEST', debug=True, force=True,
+            request="Test",
+        )
+        assert result is None, result
+        assert error is None, error
         all_history = self.session.get_history(
             'TEST', only_since_last_compaction=False
         )
