@@ -460,8 +460,8 @@ class TestTools(unittest.IsolatedAsyncioTestCase):
             )
         assert "not allowed by whitelist" in str(e.exception), e.exception
 
-    async def test_tool_whitelist_empty_allows_all(self):
-        """Test that an empty whitelist allows tool execution."""
+    async def test_tool_whitelist_empty_blocks_all(self):
+        """Test that an empty whitelist blocks all tool execution."""
         @tool(name="any_tool", description="Any tool")
         def any_tool(x: int) -> int:
             return x
@@ -473,8 +473,9 @@ class TestTools(unittest.IsolatedAsyncioTestCase):
             ),
         )
 
-        result = await execute_tool_call(tool_call, tool_whitelist=set())
-        assert result == 5, result
+        with self.assertRaises(ToolExecutionError) as e:
+            await execute_tool_call(tool_call, tool_whitelist=set())
+        assert "not allowed by whitelist" in str(e.exception), e.exception
 
     async def test_parameter_type_validation(self):
         """Test parameter type validation for string, int, number, bool."""
@@ -655,22 +656,33 @@ class TestTools(unittest.IsolatedAsyncioTestCase):
         def outer_tool(data: int) -> int:
             return data + 10
 
-        nested_call = ToolCall(
-            function=ToolCallFunction(
-                name="inner",
-                arguments={"x": 5},
-            ),
-        )
+        def make_outer() -> ToolCall:
+            return ToolCall(
+                function=ToolCallFunction(
+                    name="outer",
+                    arguments={
+                        "data": ToolCall(
+                            function=ToolCallFunction(
+                                name="inner",
+                                arguments={"x": 5},
+                            ),
+                        ),
+                    },
+                ),
+            )
 
-        outer_call = ToolCall(
-            function=ToolCallFunction(
-                name="outer",
-                arguments={"data": nested_call},
-            ),
-        )
-
-        result = await execute_tool_call(outer_call)
+        result = await execute_tool_call(make_outer())
         assert result == 20, result
+
+        result = await execute_tool_call(
+            make_outer(), tool_whitelist={"outer", "inner"}
+        )
+        assert result == 20, result
+
+        with self.assertRaises(ToolExecutionError) as e:
+            await execute_tool_call(make_outer(), tool_whitelist={"outer"})
+        assert "not allowed by whitelist" in str(e.exception), e.exception
+        assert "inner" in str(e.exception), e.exception
 
     async def test_nested_tool_call_deep_nesting(self):
         """Test deeply nested tool calls."""
@@ -750,6 +762,34 @@ class TestTools(unittest.IsolatedAsyncioTestCase):
 
         result = await execute_tool_call(outer_call)
         assert result == 9, result
+
+        def make_call() -> ToolCall:
+            return ToolCall(
+                function=ToolCallFunction(
+                    name="sum_all",
+                    arguments={
+                        "data": [
+                            ToolCall(
+                                function=ToolCallFunction(
+                                    name="add_one",
+                                    arguments={"x": 1},
+                                ),
+                            ),
+                            ToolCall(
+                                function=ToolCallFunction(
+                                    name="add_one",
+                                    arguments={"x": 2},
+                                ),
+                            ),
+                        ],
+                    },
+                ),
+            )
+
+        with self.assertRaises(ToolExecutionError) as e:
+            await execute_tool_call(make_call(), tool_whitelist={"sum_all"})
+        assert "not allowed by whitelist" in str(e.exception), e.exception
+        assert "add_one" in str(e.exception), e.exception
 
     async def test_type_conversion_in_nested_calls(self):
         """Test automatic type conversions and dependency execution order."""

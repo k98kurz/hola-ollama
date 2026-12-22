@@ -485,24 +485,33 @@ async def _evaluate_value(
         value: Any,
         registry: ToolRegistry,
         session: SessionProtocol | None = None,
+        tool_whitelist: set[str] | None = None,
     ) -> Any:
     """Recursively evaluate ToolCall objects in values."""
     if isinstance(value, ToolCall):
+        if  (   tool_whitelist is not None
+                and value.function.name not in tool_whitelist
+            ):
+            raise ToolExecutionError(
+                f"Tool not allowed by whitelist: {value.function.name}"
+            )
         if value.evaluated:
             return value.value
 
-        result = await registry.execute_tool_call(value, session)
+        result = await registry.execute_tool_call(
+            value, session, tool_whitelist
+        )
         value.value = result
         value.evaluated = True
         return result
     elif isinstance(value, list):
         return [
-            await _evaluate_value(item, registry, session)
+            await _evaluate_value(item, registry, session, tool_whitelist)
             for item in value
         ]
     elif isinstance(value, dict):
         return {
-            k: await _evaluate_value(v, registry, session)
+            k: await _evaluate_value(v, registry, session, tool_whitelist)
             for k, v in value.items()
         }
     return value
@@ -513,6 +522,7 @@ async def _convert_arguments_for_tool(
         tool_def: ToolDefinition,
         registry: ToolRegistry | None = None,
         session: SessionProtocol | None = None,
+        tool_whitelist: set[str] | None = None,
     ) -> dict[str, Any]:
     """Convert argument types to match tool schema, evaluating nested
         ToolCall objects first.
@@ -540,16 +550,17 @@ async def _convert_arguments_for_tool(
             elif param_type == "array":
                 if not isinstance(value, list):
                     value = [value]
+                if registry is not None:
+                    value = await _evaluate_value(
+                        value, registry, session, tool_whitelist
+                    )
                 item_schema = param_schema.get("items", {})
                 item_type = item_schema.get("type")
                 if item_type:
-                    converted[key] = []
-                    for item in value:
-                        if isinstance(item, ToolCall):
-                            item = await _evaluate_value(item, registry, session)
-                        converted[key].append(
-                            _convert_type(item, _python_type_from_schema(item_type))
-                        )
+                    converted[key] = [
+                        _convert_type(item, _python_type_from_schema(item_type))
+                        for item in value
+                    ]
                 else:
                     converted[key] = value
             elif param_type == "object":
@@ -660,7 +671,7 @@ class ToolRegistry:
         if func is None:
             raise ToolExecutionError(f"Tool not found: {name}")
 
-        if tool_whitelist and name not in tool_whitelist:
+        if tool_whitelist is not None and name not in tool_whitelist:
             raise ToolExecutionError(f"Tool not allowed by whitelist: {name}")
 
         args = tool_call.function.arguments.copy()
@@ -674,16 +685,18 @@ class ToolRegistry:
         had_nested_calls = any(isinstance(v, ToolCall) for v in args.values())
 
         for key, value in args.items():
-            args[key] = await _evaluate_value(value, self, session)
+            args[key] = await _evaluate_value(
+                value, self, session, tool_whitelist
+            )
 
         if tool_def is not None:
             if session is not None and args != original_args:
                 args = await _convert_arguments_for_tool(
-                    args, tool_def, self, session
+                    args, tool_def, self, session, tool_whitelist
                 )
             elif had_nested_calls:
                 args = await _convert_arguments_for_tool(
-                    args, tool_def, self, session
+                    args, tool_def, self, session, tool_whitelist
                 )
 
             args = _coerce_enum_args(args, tool_def, func)
