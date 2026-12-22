@@ -2,7 +2,7 @@ from pathlib import Path
 from importlib.resources import files
 from hola.cui.basic.chat import DEFAULT_HOST, DEFAULT_MODEL, run_chat
 from hola.cui.basic.commands import parse_mode
-from hola.permissions import Permission
+from hola.permissions import PERM_HOOK_MODES, Permission
 from hola.session import list_sessions_with_names
 from hola.tools import get_tool, list_tools
 from hola.tools.types import ToolDefinition
@@ -228,6 +228,18 @@ def main() -> None:
         default=None,
     )
     chat_parser.add_argument(
+        '--perm-hook',
+        metavar='MODE',
+        choices=PERM_HOOK_MODES,
+        help=(
+            "Permission hook behavior for missing file permission "
+            "bits: ask to prompt, deny to refuse, or allow to "
+            "approve transiently. Written to the session config, "
+            "new or existing. Stored value kept when omitted."
+        ),
+        default=None,
+    )
+    chat_parser.add_argument(
         '--xml',
         action='store_true',
         help='Use XML workaround chat adapter'
@@ -360,6 +372,7 @@ def main() -> None:
                     permissions=permissions,
                     max_context=args.max_context,
                     effort=args.effort,
+                    perm_hook=args.perm_hook,
                 )
             )
         except KeyboardInterrupt:

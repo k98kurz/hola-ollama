@@ -10,7 +10,7 @@ from hola.client import BaseClient
 from hola.errors import type_assert, value_assert
 from hola.helpers import render_tool_result
 from hola.logger import get_logger, log_method_calls
-from hola.permissions import Permission
+from hola.permissions import PERM_HOOK_MODES, Permission
 from hola.prompts.adapters import (
     tool_enabled_chat_adapter, xml_workaround_chat_adapter
 )
@@ -44,6 +44,7 @@ class ChatHarness:
             max_tool_calls: int = 999, *,
             session: SessionProtocol, use_xml: bool = False,
             phase: str = AGENT_PHASE, effort: str | None = None,
+            perm_hook: str | None = None,
         ) -> None:
         """Initialize the harness. A `system` prompt, when given, is
             written into the session config under
@@ -53,10 +54,10 @@ class ChatHarness:
             startup and every message is persisted as it is produced.
             `model` seeds `models.DEFAULT` in the session config when
             unset; the config is the single source of truth for the
-            active model. `show_thinking` and `effort`, when given,
-            are written into the session's `harness` configuration
-            for `phase`, overwriting any stored value; when omitted
-            the stored values are kept.
+            active model. `show_thinking`, `effort`, and `perm_hook`,
+            when given, are written into the session's `harness`
+            configuration for `phase`, overwriting any stored value;
+            when omitted the stored values are kept.
         """
         self.client = client
         self.console = console
@@ -87,6 +88,8 @@ class ChatHarness:
             self.show_thinking = show_thinking
         if effort is not None:
             self.effort = effort
+        if perm_hook is not None:
+            self.perm_hook = perm_hook
         self.session.set_permission_hook(self._permission_hook)
         self._register_workflow_hooks()
         self.history.extend(self.session.get_history(self.phase))
@@ -231,6 +234,24 @@ class ChatHarness:
         )
         self._set_harness_config('effort', value)
 
+    @property
+    def perm_hook(self) -> str:
+        """How missing permission bits are handled, sourced from
+            `perm_hook` in the `harness` config for `phase` and
+            defaulting to `ask`. Assigning writes the value back
+            for `phase`.
+        """
+        value = self._harness_config().get('perm_hook', 'ask')
+        type_assert(isinstance(value, str), "harness.perm_hook must be str")
+        value_assert(value in PERM_HOOK_MODES, f"invalid perm_hook: {value!r}")
+        return value
+
+    @perm_hook.setter
+    def perm_hook(self, value: str) -> None:
+        type_assert(isinstance(value, str), "perm_hook must be str")
+        value_assert(value in PERM_HOOK_MODES, f"invalid perm_hook: {value!r}")
+        self._set_harness_config('perm_hook', value)
+
     def slash(self, command: str, description: str = ''):
         """Decorator for registering a slash command. Calls
             `register_slash_command` under the hood.
@@ -278,10 +299,16 @@ class ChatHarness:
     async def _permission_hook(
             self, path: str, requested: int, current: int
         ) -> tuple[bool, list[str]]:
-        """Ask the user to approve missing permission bits. Writes a
-            prompt, then waits for `/allow`, `/allow once`, or `/deny`.
-            A plain approval persists the new bits on the session.
+        """Handle missing permission bits according to `perm_hook`.
+            `deny` refuses without prompting; `allow` approves
+            transiently without persisting; `ask` writes a prompt,
+            then waits for `/allow`, `/allow once`, or `/deny`. A
+            plain approval persists the new bits on the session.
         """
+        if self.perm_hook == "deny":
+            return (False, ["permission hook denies request"])
+        if self.perm_hook == "allow":
+            return (True, [])
         if self._pending_approval is not None:
             return (False, ["another permission request is pending"])
         missing = requested & ~current

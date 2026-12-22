@@ -13,7 +13,7 @@ from hola.client import BaseClient, ClientConfig
 from hola.errors import value_assert
 from hola.logger import get_logger, set_log_level
 from hola.ollama import OllamaClient
-from hola.permissions import Permission
+from hola.permissions import PERM_HOOK_MODES, Permission
 from hola.session import Session, create_session, session_exists
 from hola.tools.types import ToolDefinition
 
@@ -32,7 +32,7 @@ async def run_chat(
         session_id: str | None = None,
         permissions: list[tuple[str, Permission]] | None = None,
         max_context: int | None = None, *,
-        effort: str | None = None,
+        effort: str | None = None, perm_hook: str | None = None,
     ) -> None:
     """Run the chat harness until input ends. A new session is
         created when `session_id` is `None`. `model` selects the
@@ -48,6 +48,9 @@ async def run_chat(
         session. `effort`, when given, is written into the
         session's `harness` configuration, including when resuming
         an existing session; when omitted the stored effort is
+        kept. `perm_hook`, when given, is written into the
+        session's `harness` configuration, including when resuming
+        an existing session; when omitted the stored value is
         kept. `show_thinking`, when given, overrides the stored
         `show_thinking` value; when omitted the stored value is
         kept, defaulting to showing thinking.
@@ -59,6 +62,10 @@ async def run_chat(
     value_assert(
         effort is None or effort.strip() != "",
         f"effort must be non-empty when given, got {effort!r}",
+    )
+    value_assert(
+        perm_hook is None or perm_hook in PERM_HOOK_MODES,
+        f"perm_hook must be one of {PERM_HOOK_MODES}, got {perm_hook!r}",
     )
     portable = not global_config
     get_logger(portable=portable)
@@ -101,7 +108,7 @@ async def run_chat(
     harness = ChatHarness(
         client, effective, console, system, show_thinking, max_tool_calls=999,
         tools=tools, session=session,
-        use_xml=use_xml, effort=effort,
+        use_xml=use_xml, effort=effort, perm_hook=perm_hook,
     )
     try:
         await harness.run()

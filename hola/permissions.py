@@ -7,6 +7,9 @@ from hola.errors import validated_dataclass
 import packify
 
 
+PERM_HOOK_MODES = ("ask", "deny", "allow")
+
+
 @validated_dataclass
 class Permission:
     """Integer-based file permissions (chmod-style, one digit: 0-7).

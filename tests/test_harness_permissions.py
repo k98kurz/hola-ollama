@@ -186,6 +186,108 @@ class TestPermCommand(HarnessPermissionTest):
         assert "defaults: temp rwx, cwd r, elsewhere none" in out
 
 
+class TestPermHook(HarnessPermissionTest):
+    """`/perm hook` mode: storage, validation, and hook behavior."""
+    def test_default_is_ask_and_bare_shows_it(self):
+        """A fresh harness defaults to `ask`; bare `/perm hook` shows it."""
+        assert self.harness.perm_hook == "ask"
+        asyncio.run(self.harness.handle_slash_command("/perm hook"))
+        assert "permission hook: ask" in self.output.getvalue()
+
+    def test_invalid_perm_hook_rejected(self):
+        """The property setter rejects values outside the mode set."""
+        with self.assertRaises(ValueError):
+            self.harness.perm_hook = "bogus"
+        assert self.harness.perm_hook == "ask"
+
+    def test_set_and_persist_mode(self):
+        """Setting a mode persists it in the harness session config."""
+        asyncio.run(self.harness.handle_slash_command("/perm hook deny"))
+        assert self.harness.perm_hook == "deny"
+        entry = self.session.config.get('harness', {}).get(
+            self.harness.phase, {}
+        )
+        assert entry.get('perm_hook') == "deny", entry
+        asyncio.run(self.harness.handle_slash_command("/perm hook allow"))
+        assert self.harness.perm_hook == "allow"
+
+    def test_invalid_mode_rejected(self):
+        """Unknown or multi-token modes print usage and change nothing."""
+        asyncio.run(self.harness.handle_slash_command("/perm hook bogus"))
+        asyncio.run(self.harness.handle_slash_command("/perm hook ask extra"))
+        assert self.harness.perm_hook == "ask"
+        assert self.output.getvalue().count(
+            "usage: /perm hook [ask|deny|allow]"
+        ) == 2
+
+    def test_deny_mode_refuses_without_prompt(self):
+        """`deny` returns granted bits with no pending request."""
+        self.harness.perm_hook = "deny"
+        perm = asyncio.run(self.session.get_file_permission(
+            "/tmp/harness_hook_deny.txt", 2
+        ))
+        assert perm.value == 0
+        assert self.harness._pending_approval is None
+        assert "Permission request" not in self.output.getvalue()
+
+    def test_allow_mode_approves_transiently(self):
+        """`allow` grants the bits without persisting or prompting."""
+        self.harness.perm_hook = "allow"
+        perm = asyncio.run(self.session.get_file_permission(
+            "/tmp/harness_hook_allow.txt", 2
+        ))
+        assert perm.value == 2
+        assert self.session.resolve_permission(
+            "/tmp/harness_hook_allow.txt"
+        ).value == 0
+        assert self.harness._pending_approval is None
+
+    def test_switch_to_deny_resolves_pending(self):
+        """Switching to `deny` mid-prompt denies the pending request."""
+        async def run():
+            task = asyncio.create_task(self.session.get_file_permission(
+                "/tmp/harness_hook_switch_deny.txt", 2
+            ))
+            await _wait_for_pending(self.harness)
+            await self.harness.handle_slash_command("/perm hook deny")
+            return await task
+
+        perm = asyncio.run(run())
+        assert perm.value == 0
+        assert self.harness._pending_approval is None
+
+    def test_switch_to_allow_resolves_pending_transiently(self):
+        """Switching to `allow` approves the pending request, once."""
+        async def run():
+            task = asyncio.create_task(self.session.get_file_permission(
+                "/tmp/harness_hook_switch_allow.txt", 2
+            ))
+            await _wait_for_pending(self.harness)
+            await self.harness.handle_slash_command("/perm hook allow")
+            return await task
+
+        perm = asyncio.run(run())
+        assert perm.value == 2
+        assert self.session.resolve_permission(
+            "/tmp/harness_hook_switch_allow.txt"
+        ).value == 0
+
+    def test_switch_to_ask_leaves_pending(self):
+        """Switching back to `ask` keeps the prompt awaiting a decision."""
+        async def run():
+            task = asyncio.create_task(self.session.get_file_permission(
+                "/tmp/harness_hook_switch_ask.txt", 2
+            ))
+            await _wait_for_pending(self.harness)
+            await self.harness.handle_slash_command("/perm hook ask")
+            assert self.harness._pending_approval is not None
+            await self.harness.handle_slash_command("/deny")
+            return await task
+
+        perm = asyncio.run(run())
+        assert perm.value == 0
+
+
 class TestApprovalFlow(HarnessPermissionTest):
     """Interactive `/allow` and `/deny` resolution of requests."""
     def test_allow_persists_grant(self):

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from hola.context import calculate_context_size
 from hola.helpers import render_tool_result
 from hola.logger import get_log_level, set_log_level
-from hola.permissions import Permission
+from hola.permissions import PERM_HOOK_MODES, Permission
 from hola.session import (
     DEFAULT_MAX_CONTEXT, Session, autocompact, check_context_threshold,
     create_session, delete_session, get_target, get_threshold,
@@ -259,7 +259,7 @@ def register_slash_commands(harness: "ChatHarness") -> None:
 
     @harness.slash(
         "perm", "manage file permissions: /perm "
-        "[list|grant <path> <mode>|rm <path>]"
+        "[list|grant <path> <mode>|rm <path>|hook [ask|deny|allow]]"
     )
     async def perm(text: str):
         """Manages session file permissions. Paths may contain
@@ -318,8 +318,30 @@ def register_slash_commands(harness: "ChatHarness") -> None:
                     f"no permission entry for {target}" + "\n"
                 )
             return
+        if sub == "hook":
+            if not rest:
+                await harness.console.write_stream(
+                    f"permission hook: {harness.perm_hook}" + "\n"
+                )
+                return
+            if rest not in PERM_HOOK_MODES:
+                await harness.console.write_stream(
+                    "usage: /perm hook [ask|deny|allow]" + "\n"
+                )
+                return
+            harness.perm_hook = rest
+            if harness._pending_approval is not None and rest != "ask":
+                harness.resolve_pending_approval(
+                    "allow_once" if rest == "allow" else "deny"
+                )
+            await harness.console.write_stream(
+                f"permission hook: {rest}" + "\n"
+            )
+            return
         await harness.console.write_stream(
-            "usage: /perm [list|grant <path> <mode>|rm <path>]" + "\n"
+            "usage: /perm "
+            "[list|grant <path> <mode>|rm <path>|hook [ask|deny|allow]]"
+            + "\n"
         )
 
     @harness.slash(
@@ -332,6 +354,7 @@ def register_slash_commands(harness: "ChatHarness") -> None:
             "verbose": harness.verbose,
             "system": harness.system,
             "effort": harness.effort,
+            "perm_hook": harness.perm_hook,
             "stats": harness.show_stats,
         }
         parts = text.split()

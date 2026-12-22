@@ -156,6 +156,26 @@ class TestRunChatSessions(unittest.IsolatedAsyncioTestCase):
             "chat_test_effort_keep", {'effort': 'low'}
         )
 
+    async def test_perm_hook_written_to_new_session(self):
+        await self.call_chat(perm_hook="deny")
+        sessions = list_sessions(True)
+        assert len(sessions) == 1, sessions
+        self.check_harness_config(sessions[0], {'perm_hook': 'deny'})
+
+    async def test_perm_hook_kept_when_omitted(self):
+        Session("chat_test_perm_hook_keep", portable=True).config = {
+            'harness': {AGENT_PHASE: {'perm_hook': 'deny'}},
+        }
+        await self.call_chat(session_id="chat_test_perm_hook_keep", model=None)
+        self.check_harness_config(
+            "chat_test_perm_hook_keep", {'perm_hook': 'deny'}
+        )
+
+    async def test_perm_hook_must_be_valid(self):
+        with self.assertRaises(ValueError) as e:
+            await self.call_chat(perm_hook="bogus")
+        assert "perm_hook" in str(e.exception), str(e.exception)
+
     async def test_effort_must_be_nonempty(self):
         with self.assertRaises(ValueError) as e:
             await self.call_chat(effort="")
