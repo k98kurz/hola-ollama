@@ -524,7 +524,7 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         harness.session.restore_messages(harness.phase, entry.messages)
         for compaction_id, message_ids in entry.marks.items():
             harness.session.set_compacted_marks(
-                compaction_id, message_ids
+                compaction_id, message_ids, harness.phase
             )
         harness.rollback_buffer.pop()
         harness.history = harness.session.get_history(harness.phase)

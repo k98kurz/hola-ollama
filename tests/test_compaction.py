@@ -11,9 +11,9 @@ from hola.ollama.client import OllamaClient
 from hola.session import Session
 from hola.session.compaction import (
     check_context_threshold,
-    get_messages_to_compact,
+    format_user_messages,
+    partition_history,
     render_transcript,
-    split_oversized_last_message,
     split_message,
     autocompact,
     COMPACTION_FAILED_MESSAGE,
@@ -307,85 +307,220 @@ class TestCheckContextThreshold(SessionTestCase):
         assert check_context_threshold(self.session, 'TEST') is True
 
 
-class TestGetMessagesToCompact(SessionTestCase):
-    """Tests for get_messages_to_compact."""
-    def test_compacts_older_messages_outside_target_tail(self):
-        self.session.config = {'context_compaction_target': {'TEST': 1}}
-        self.session.add_message(
-            'm', 'TEST', Message(role=Role.USER, content='first')
-        )
-        self.session.add_message(
-            'm', 'TEST', Message(role=Role.USER, content='second')
-        )
-        self.session.add_message(
-            'm', 'TEST', Message(role=Role.USER, content='third')
-        )
-        result = get_messages_to_compact(self.session, 'TEST')
-        assert [m.content for m in result] == ['first', 'second'], result
+class TestPartitionHistory(SessionTestCase):
+    """Tests for partition_history: fills the compaction target from
+        the newest message backwards, splitting the oldest message in
+        the tail when it does not fit whole.
+    """
+    def _add(self, content, role=Role.USER):
+        return self.session.add_message('m', 'TEST', Message(
+            role=role, content=content,
+        ))
 
-    def test_nothing_selected_when_all_messages_fit_target(self):
+    def test_empty_history(self):
+        to_compact, tail = partition_history(self.session, 'TEST')
+        assert to_compact == []
+        assert tail == []
+
+    def test_all_messages_retained_when_they_fit(self):
         self.session.config = {
             'context_compaction_target': {'TEST': 100000}
         }
-        self.session.add_message(
-            'm', 'TEST', Message(role=Role.USER, content='first')
-        )
-        self.session.add_message(
-            'm', 'TEST', Message(role=Role.USER, content='second')
-        )
-        result = get_messages_to_compact(self.session, 'TEST')
-        assert result == [], result
+        self._add('first')
+        self._add('second')
+        to_compact, tail = partition_history(self.session, 'TEST')
+        assert to_compact == []
+        assert [m.content for m in tail] == ['first', 'second']
 
-    def test_empty_history_returns_empty_list(self):
-        result = get_messages_to_compact(self.session, 'TEST')
-        assert result == []
+    def test_splits_oldest_message_in_tail(self):
+        # Each message is 100 tokens; target 150 leaves a 112.5 tail
+        # budget, keeping the newest message whole and splitting the
+        # next one. The boundary message is sent for compaction whole;
+        # only its continuation is retained in the tail.
+        self.session.config = {'context_compaction_target': {'TEST': 150}}
+        self._add('a' * 400)
+        self._add('b' * 400)
+        self._add('c' * 400)
+        history = self.session.get_history('TEST')
+        to_compact, tail = partition_history(self.session, 'TEST')
+        assert [m.content for m in to_compact] == [
+            'a' * 400, 'b' * 400
+        ], to_compact
+        assert to_compact[0].sequence == history[0].sequence
+        assert to_compact[1].sequence == history[1].sequence
+        assert tail[0].id is None, tail[0]
+        assert tail[0].content.startswith(CONTINUED_MESSAGE_HEADER)
+        assert _tail_content_of(tail[0].content) == 'b' * 16
+        assert [m.content for m in tail[1:]] == ['c' * 400]
 
-    def test_newest_message_retained_when_alone_over_target(self):
-        self.session.config = {'context_compaction_target': {'TEST': 1}}
-        self.session.add_message(
-            'm', 'TEST', Message(role=Role.USER, content='first')
+    def test_newest_message_split_when_alone_over_target(self):
+        self.session.config = {'context_compaction_target': {'TEST': 50}}
+        self._add('x' * 400)
+        to_compact, tail = partition_history(self.session, 'TEST')
+        assert [m.content for m in to_compact] == ['x' * 400], to_compact
+        assert len(tail) == 1
+        assert tail[0].id is None
+        assert _tail_content_of(tail[0].content) == 'x' * 116
+
+    def test_no_split_when_split_budget_exhausted_by_header(self):
+        # Remaining budget converts to fewer retained chars than the
+        # continuation header costs, so the message is compacted whole.
+        self.session.config = {'context_compaction_target': {'TEST': 15}}
+        self._add('a' * 40)
+        self._add('b' * 40)
+        self._add('c' * 40)
+        to_compact, tail = partition_history(self.session, 'TEST')
+        assert [m.content for m in to_compact] == ['a' * 40, 'b' * 40]
+        assert [m.content for m in tail] == ['c' * 40]
+
+    def test_compaction_message_folds_whole_when_boundary(self):
+        self.session.config = {'context_compaction_target': {'TEST': 6}}
+        self._add('first')
+        self._add('second')
+        self.session.add_compaction(
+            MODEL, 'TEST', 'summary',
+            [m.id for m in self.session.get_history('TEST')],
         )
-        result = get_messages_to_compact(self.session, 'TEST')
-        assert result == [], result
+        self._add('third')
+        self._add('fourth')
+        to_compact, tail = partition_history(self.session, 'TEST')
+        # The tail budget is 4.5: `third` and `fourth` fit whole, and
+        # the compaction message is the boundary. It is never split;
+        # it folds into the new summary whole.
+        assert [m.content for m in to_compact] == ['summary'], to_compact
+        assert [m.content for m in tail] == ['third', 'fourth']
 
     def test_target_derived_from_compaction_ratio(self):
         self.session.config = {
             'context_compaction_ratio': 0.5,
             'max_context': {'TEST': 10},
         }
-        self.session.add_message(
-            'm', 'TEST', Message(role=Role.USER, content='first')
-        )
-        self.session.add_message(
-            'm', 'TEST', Message(role=Role.USER, content='second')
-        )
-        self.session.add_message(
-            'm', 'TEST', Message(role=Role.USER, content='third')
-        )
-        result = get_messages_to_compact(self.session, 'TEST')
-        assert [m.content for m in result] == ['first'], result
+        self._add('first')
+        self._add('second')
+        self._add('third')
+        # Target is 5 tokens; the 3.75 tail budget keeps only
+        # `third` whole.
+        to_compact, tail = partition_history(self.session, 'TEST')
+        assert [m.content for m in to_compact] == ['first', 'second']
+        assert [m.content for m in tail] == ['third']
 
-    def test_existing_compaction_is_part_of_the_selection(self):
-        self.session.config = {'context_compaction_target': {'TEST': 1}}
-        for content in ('first', 'second', 'third', 'fourth'):
-            self.session.add_message(
-                'm', 'TEST', Message(role=Role.USER, content=content)
-            )
-        self.session.insert_compaction(MODEL, 'TEST', 'summary', [2, 4])
-        result = get_messages_to_compact(self.session, 'TEST')
-        assert [m.content for m in result] == ['summary', 'third'], result
+    def test_measured_tokens_shrink_retained_suffix(self):
+        self.session.config = {'context_compaction_target': {'TEST': 500}}
+        self._add('hello world')
+        self._add('\n'.join(
+            f'line {i:03d}: ' + ('x' * 70) for i in range(50)
+        ))
+        _, plain_tail = partition_history(self.session, 'TEST')
+        seq = self.session.get_history('TEST')[-1].sequence
+        self.session.dbsession.messages().query().equal(
+            'sequence', seq
+        ).update({'tokens': 3000})
+        _, dense_tail = partition_history(self.session, 'TEST')
+        assert len(dense_tail[0].content) < len(plain_tail[0].content), (
+            len(dense_tail[0].content), len(plain_tail[0].content)
+        )
 
-    def test_compaction_only_selection_when_target_too_tight(self):
-        self.session.config = {'context_compaction_target': {'TEST': 1}}
-        self.session.add_message(
-            'm', 'TEST', Message(role=Role.USER, content='first')
+    def test_split_of_tool_call_message_keeps_digest_in_tail(self):
+        self.session.config = {'context_compaction_target': {'TEST': 200}}
+        tc = ToolCall(
+            call_id='c1',
+            function=ToolCallFunction(
+                name='bigwrite', arguments={'content': 'y' * 2000},
+            ),
         )
-        self.session.insert_compaction(MODEL, 'TEST', 'summary', [2])
+        self._add('x', Role.ASSISTANT)
+        # Patch the most recent row to carry the tool call; zero out
+        # the stored estimate so the packed size is re-derived.
+        seq = self.session.get_history('TEST')[-1].sequence
+        row = self.session.dbsession.messages().query().equal(
+            'sequence', seq
+        ).first()
+        row.details = {'tool_calls': [tc]}
+        row.estimated_tokens = 0
+        row.save()
+        to_compact, tail = partition_history(self.session, 'TEST')
+        assert len(to_compact) == 1
+        assert to_compact[0].content == 'x', to_compact
+        assert len(tail) == 1
+        assert '- [bigwrite]' in tail[0].content
+        assert _tail_content_of(tail[0].content) == 'x'
+
+    def test_split_of_tool_result_keeps_tool_identity(self):
+        self.session.config = {'context_compaction_target': {'TEST': 200}}
+        self._add('x', Role.ASSISTANT)
         self.session.add_message(
-            'm', 'TEST', Message(role=Role.USER, content='second')
+            MODEL, 'TEST',
+            Message(role=Role.TOOL, content='y' * 4000,
+                    tool_name='search', call_id='c1'),
         )
-        result = get_messages_to_compact(self.session, 'TEST')
-        assert [m.content for m in result] == ['summary'], result
+        to_compact, tail = partition_history(self.session, 'TEST')
+        assert len(to_compact) == 2, to_compact
+        assert len(tail) == 1, tail
+        assert tail[0].role is Role.TOOL, tail
+        assert tail[0].tool_name == 'search', tail
+        assert tail[0].call_id == 'c1', tail
+
+    def test_tool_group_compacted_whole_when_boundary(self):
+        self.session.config = {'context_compaction_target': {'TEST': 200}}
+        tc = ToolCall(
+            call_id='c1',
+            function=ToolCallFunction(name='search', arguments={'q': 'x'}),
+        )
+        self._add('a' * 400)
+        self.session.add_message(
+            MODEL, 'TEST',
+            Message(role=Role.ASSISTANT, content='x', tool_calls=[tc]),
+        )
+        self.session.add_message(
+            MODEL, 'TEST',
+            Message(role=Role.TOOL, content='t' * 600,
+                    tool_name='search', call_id='c1'),
+        )
+        self._add('z' * 40)
+        to_compact, tail = partition_history(self.session, 'TEST')
+        assert [m.content for m in tail] == ['z' * 40], tail
+        assert [m.role for m in to_compact] == [
+            Role.USER, Role.ASSISTANT, Role.TOOL
+        ], to_compact
+        assert not any(m.role is Role.TOOL for m in tail), tail
+
+    def test_tool_group_retained_whole_when_it_fits(self):
+        self.session.config = {'context_compaction_target': {'TEST': 500}}
+        tc = ToolCall(
+            call_id='c1',
+            function=ToolCallFunction(name='search', arguments={'q': 'x'}),
+        )
+        self._add('a' * 400)
+        self.session.add_message(
+            MODEL, 'TEST',
+            Message(role=Role.ASSISTANT, content='x', tool_calls=[tc]),
+        )
+        self.session.add_message(
+            MODEL, 'TEST',
+            Message(role=Role.TOOL, content='t' * 400,
+                    tool_name='search', call_id='c1'),
+        )
+        self._add('z' * 40)
+        to_compact, tail = partition_history(self.session, 'TEST')
+        assert to_compact == [], to_compact
+        assert [m.role for m in tail] == [
+            Role.USER, Role.ASSISTANT, Role.TOOL, Role.USER
+        ], tail
+        assert tail[1].tool_calls[0].call_id == 'c1', tail[1]
+        assert tail[2].call_id == 'c1', tail[2]
+
+    def test_extra_reserve_shrinks_retained_tail(self):
+        self.session.config = {'context_compaction_target': {'TEST': 150}}
+        for c in ('a' * 400, 'b' * 400, 'c' * 400):
+            self._add(c)
+        _, plain_tail = partition_history(self.session, 'TEST')
+        assert len(plain_tail) == 2, plain_tail
+        assert _tail_content_of(plain_tail[0].content) == 'b' * 16
+        _, reserved_tail = partition_history(
+            self.session, 'TEST', extra_reserve=50
+        )
+        assert len(reserved_tail) == 1, reserved_tail
+        assert reserved_tail[0].content.startswith(CONTINUED_MESSAGE_HEADER)
 
 
 class TestSplitMessage(unittest.TestCase):
@@ -636,184 +771,6 @@ class TestResolveCompactionContent(unittest.TestCase):
         assert _resolve_compaction_content(response) == ''
 
 
-class TestSplitOversizedLastMessage(SessionTestCase):
-    """Tests for split_oversized_last_message."""
-    def _huge_content(self, lines: int = 50) -> str:
-        return '\n'.join(
-            f'line {i:03d}: ' + ('x' * 70) for i in range(lines)
-        )
-
-    def _add_history(self):
-        self.session.add_message(
-            'm', 'TEST', Message(role=Role.USER, content='hello world')
-        )
-        self.session.add_message(
-            'm', 'TEST',
-            Message(role=Role.USER, content=self._huge_content()),
-        )
-
-    def test_splits_oversized_last_message(self):
-        self.session.config = {
-            'context_threshold': 800,
-            'context_compaction_target': {'TEST': 500},
-        }
-        self._add_history()
-        history = self.session.get_history('TEST')
-        first, last = history
-        assert len(last.content) > 4000, len(last.content)
-        to_compact = get_messages_to_compact(self.session, 'TEST')
-        result, tail = split_oversized_last_message(
-            self.session, 'TEST', to_compact
-        )
-        assert tail is not None
-        assert [m.sequence for m in result] == [
-            first.sequence, last.sequence
-        ]
-        head = result[-1]
-        assert head.sequence == last.sequence
-        assert head.content != last.content
-        assert head.content + _tail_content_of(tail) == last.content
-        assert head.content.endswith('\n')
-        assert not head.is_compaction
-        assert _tail_content_of(tail).startswith('line 0')
-
-    def test_no_split_when_last_message_fits(self):
-        self.session.config = {
-            'context_threshold': 100000,
-            'context_compaction_target': {'TEST': 500},
-        }
-        self._add_history()
-        to_compact = get_messages_to_compact(self.session, 'TEST')
-        result, tail = split_oversized_last_message(
-            self.session, 'TEST', to_compact
-        )
-        assert tail is None
-        assert result == to_compact
-
-    def test_reserve_clamped_to_half_threshold(self):
-        self.session.config = {
-            'context_threshold': 100,
-            'context_compaction_target': {'TEST': 1000},
-            'context_compaction_reserve': 1000,
-        }
-        self._add_history()
-        to_compact = get_messages_to_compact(self.session, 'TEST')
-        result, tail = split_oversized_last_message(
-            self.session, 'TEST', to_compact
-        )
-        # Reserve clamps to 50, so budget = 100 - 50 - 0 = 50 tokens.
-        assert tail is not None
-        assert len(_tail_content_of(tail)) <= 50 * 4
-
-    def test_no_split_when_other_retained_exceeds_budget(self):
-        self.session.config = {
-            'context_threshold': 100,
-            'context_compaction_target': {'TEST': 100},
-        }
-        self.session.add_message(
-            'm', 'TEST', Message(role=Role.USER, content='a' * 160)
-        )
-        self.session.add_message(
-            'm', 'TEST', Message(role=Role.USER, content='b' * 320)
-        )
-        self.session.add_message(
-            'm', 'TEST', Message(role=Role.USER, content='c' * 11)
-        )
-        to_compact = get_messages_to_compact(self.session, 'TEST')
-        # Target 100 selects only the 40-token 'a' message; the 80-token
-        # 'b' message is retained unselected and alone keeps the split
-        # budget (100 - 25 reserve - 80) nonpositive.
-        assert [m.content for m in to_compact] == ['a' * 160]
-        result, tail = split_oversized_last_message(
-            self.session, 'TEST', to_compact
-        )
-        assert tail is None
-        assert result == to_compact
-
-    def _set_last_tokens(self, tokens: int) -> None:
-        seq = self.session.get_history('TEST')[-1].sequence
-        self.session.dbsession.messages().query().equal(
-            'sequence', seq
-        ).update({'tokens': tokens})
-
-    def test_measured_tokens_shrink_retained_tail(self):
-        self.session.config = {
-            'context_threshold': 800,
-            'context_compaction_target': {'TEST': 500},
-        }
-        self._add_history()
-        to_compact = get_messages_to_compact(self.session, 'TEST')
-        _, plain_tail = split_oversized_last_message(
-            self.session, 'TEST', to_compact
-        )
-        self._set_last_tokens(3000)
-        to_compact = get_messages_to_compact(self.session, 'TEST')
-        _, dense_tail = split_oversized_last_message(
-            self.session, 'TEST', to_compact
-        )
-        assert plain_tail is not None
-        assert dense_tail is not None
-        assert len(dense_tail) < len(plain_tail), (
-            len(dense_tail), len(plain_tail)
-        )
-
-    def test_reserve_override_changes_retained_size(self):
-        config = {
-            'context_threshold': 800,
-            'context_compaction_target': {'TEST': 500},
-            'context_compaction_reserve': 50,
-        }
-        self.session.config = config
-        self._add_history()
-        to_compact = get_messages_to_compact(self.session, 'TEST')
-        _, small_reserve_tail = split_oversized_last_message(
-            self.session, 'TEST', to_compact
-        )
-        # The config setter merges keys, so this only bumps the reserve.
-        self.session.config = {'context_compaction_reserve': 600}
-        to_compact = get_messages_to_compact(self.session, 'TEST')
-        _, big_reserve_tail = split_oversized_last_message(
-            self.session, 'TEST', to_compact
-        )
-        assert small_reserve_tail is not None
-        assert big_reserve_tail is not None
-        assert len(small_reserve_tail) > len(big_reserve_tail), (
-            len(small_reserve_tail), len(big_reserve_tail)
-        )
-
-    def test_tool_calls_dominated_message_splits_to_digest(self):
-        self.session.config = {
-            'context_threshold': 400,
-            'context_compaction_target': {'TEST': 200},
-        }
-        tc = ToolCall(
-            call_id='c1',
-            function=ToolCallFunction(
-                name='bigwrite', arguments={'content': 'y' * 2000},
-            ),
-        )
-        self.session.add_message(
-            'm', 'TEST',
-            Message(role=Role.ASSISTANT, content='x', tool_calls=[tc]),
-        )
-        # The single message is always retained, so the selection is
-        # empty; the split turns the oversized message into a head.
-        to_compact = get_messages_to_compact(self.session, 'TEST')
-        assert to_compact == []
-        history = self.session.get_history('TEST')
-        result, tail = split_oversized_last_message(
-            self.session, 'TEST', to_compact
-        )
-        assert tail is not None
-        head = result[-1]
-        assert head.sequence == history[-1].sequence
-        assert head.content == ''
-        assert head.tool_calls is not None
-        assert head.tool_calls[0].function.name == 'bigwrite'
-        assert '- [bigwrite]' in tail
-        assert len(_tail_content_of(tail)) < 300
-
-
 class TestAutocompactAdapterResolution(unittest.TestCase):
     """Autocompact adapter lookup resolves via the ADAPTERS registry
         and rejects unknown names. No Ollama calls.
@@ -896,8 +853,19 @@ class TestAutocompactDefaults(unittest.TestCase):
                 self.session, None, 'TEST', force=True
             ))
         assert result is not None
+        assert result.content.startswith(
+            '<context>\n[user]: msg 0\n\n[user]: msg 1\n\n'
+            '[user]: msg 2\n</context>\n\n'
+        ), result.content
         assert COMPACTION_FAILED_MESSAGE in result.content, result.content
         assert isinstance(error, Exception), error
+
+    def test_format_user_messages(self):
+        assert format_user_messages([]) == ''
+        assert format_user_messages(['only']) == '[user]: only'
+        assert format_user_messages(['first', 'second']) == (
+            '[user]: first\n\n[user]: second'
+        )
 
     def test_existing_compaction_rolls_into_new_summary(self):
         self.session.config = {
@@ -910,7 +878,10 @@ class TestAutocompactDefaults(unittest.TestCase):
             self.session.add_message(
                 MODEL, 'TEST', Message(role=Role.USER, content=f'msg {i}')
             )
-        self.session.insert_compaction(MODEL, 'TEST', 'old summary', [2, 4])
+        self.session.add_compaction(
+            MODEL, 'TEST', 'old summary',
+            [m.id for m in self.session.get_history('TEST')],
+        )
         for i in range(2, 4):
             self.session.add_message(
                 MODEL, 'TEST', Message(role=Role.USER, content=f'msg {i}')
@@ -922,10 +893,11 @@ class TestAutocompactDefaults(unittest.TestCase):
         assert result is not None
         assert COMPACTION_FAILED_MESSAGE in result.content, result.content
         assert isinstance(error, Exception), error
+        # Target 1 token retains nothing, so the new summary
+        # replaces the whole window, old summary included.
         history = self.session.get_history('TEST')
-        assert len(history) == 2, history
+        assert len(history) == 1, history
         assert history[0].is_compaction is True, history
-        assert history[1].content == 'msg 3', history[1].content
         all_history = self.session.get_history(
             'TEST', only_since_last_compaction=False
         )
@@ -973,8 +945,9 @@ class TestAutocompactDefaults(unittest.TestCase):
         self._add_turns(7)
         serialized = _serialize_recent_user_messages(self.session, 'TEST')
         assert serialized is not None
-        contents = json.loads(serialized)
-        assert contents == [f'msg {i}' for i in range(2, 7)], contents
+        assert serialized == '\n\n'.join(
+            f'[user]: msg {i}' for i in range(2, 7)
+        ), serialized
 
     def test_serialize_recent_user_messages_empty(self):
         for i in range(3):
@@ -1125,9 +1098,9 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
         history = self.session.get_history(
             'TEST', only_since_last_compaction=True
         )
+        assert len(history) == 1, history
         assert history[0].is_compaction is True
         assert history[0].content == result.content
-        assert history[1].content == 'second', history[1].content
         all_history = self.session.get_history(
             'TEST', only_since_last_compaction=False
         )
@@ -1156,12 +1129,12 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
             m for m in all_history
             if not m.compacted_by and not m.is_compaction
         ]
+        # Target 1 token is too small to retain any message, even
+        # split, so all three are compacted.
         assert [m.content for m in compacted] == [
-            'number 0', 'number 1'
+            'number 0', 'number 1', 'number 2'
         ], [m.content for m in compacted]
-        assert [m.content for m in unmarked] == [
-            'number 2'
-        ], [m.content for m in unmarked]
+        assert unmarked == [], [m.content for m in unmarked]
 
     async def test_force_with_empty_history_returns_none(self):
         result, error = await autocompact(
@@ -1175,13 +1148,13 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
         self.session.add_message(
             MODEL, 'TEST', Message(role=Role.USER, content='original')
         )
-        seqs = [
-            m.sequence for m in self.session.get_history(
+        ids = [
+            m.id for m in self.session.get_history(
                 'TEST', only_since_last_compaction=False
             )
         ]
-        self.session.insert_compaction(
-            MODEL, 'TEST', 'existing summary', seqs
+        self.session.add_compaction(
+            MODEL, 'TEST', 'existing summary', ids
         )
         result, error = await autocompact(
             self.session, None, 'TEST', debug=True, force=True,
@@ -1199,18 +1172,18 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
             self):
         self.session.config = {
             'models': {'DEFAULT': MODEL},
-            'context_compaction_target': {'TEST': 1},
+            'context_compaction_target': {'TEST': 15},
         }
         self.session.add_message(
             MODEL, 'TEST', Message(role=Role.USER, content='original')
         )
-        seqs = [
-            m.sequence for m in self.session.get_history(
+        ids = [
+            m.id for m in self.session.get_history(
                 'TEST', only_since_last_compaction=False
             )
         ]
-        self.session.insert_compaction(
-            MODEL, 'TEST', 'existing summary', seqs
+        self.session.add_compaction(
+            MODEL, 'TEST', 'existing summary', ids
         )
         self.session.add_message(
             MODEL, 'TEST', Message(role=Role.USER, content='retained')
@@ -1240,11 +1213,6 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
         )
         return huge
 
-    def _tail_section_of(self, content: str) -> str:
-        return content.split(
-            f'\n\n{CONTINUED_MESSAGE_HEADER}\n', 1
-        )[1]
-
     async def test_autocompact_splits_oversized_last_message(self):
         self.session.config = {'models': {'DEFAULT': MODEL}}
         self._add_oversized_history()
@@ -1255,15 +1223,22 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
         assert result is not None
         assert result.role == Role.SYSTEM, result.role
         assert 'Compaction failed' not in result.content, result.content
-        assert CONTINUED_MESSAGE_HEADER in result.content
-        tail_section = self._tail_section_of(result.content)
-        assert 'chapter 239:' in tail_section
-        assert 'chapter 000:' not in tail_section
-        assert 'chapter 150:' in tail_section
+        # Context is prepended to the stored summary, but the
+        # retained tail is a separate DB message, not part of it.
+        assert result.content.startswith(
+            '<context>\nTest\n</context>\n\n'
+        ), result.content
+        assert CONTINUED_MESSAGE_HEADER not in result.content
         history = self.session.get_history('TEST')
-        assert len(history) == 1
+        assert len(history) == 2, history
         assert history[0].is_compaction is True
         assert history[0].content == result.content
+        assert history[1].sequence == history[0].sequence + 2
+        assert history[1].content.startswith(CONTINUED_MESSAGE_HEADER)
+        assert 'chapter 239:' in history[1].content, history[1].content
+        assert 'chapter 000:' not in history[1].content
+        assert 'chapter 200:' in history[1].content
+        assert 'chapter 100:' not in history[1].content
         all_history = self.session.get_history(
             'TEST', only_since_last_compaction=False
         )
@@ -1287,14 +1262,18 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
         )
         assert result is not None
         assert result.role == Role.SYSTEM, result.role
-        assert COMPACTION_FAILED_MESSAGE in result.content
-        tail_section = self._tail_section_of(result.content)
-        assert 'chapter 239:' in tail_section
-        assert 'chapter 000:' not in tail_section
+        assert result.content.startswith(
+            '<context>\nTest\n</context>\n\n' + COMPACTION_FAILED_MESSAGE
+        ), result.content
+        assert CONTINUED_MESSAGE_HEADER not in result.content
         history = self.session.get_history('TEST')
-        assert len(history) == 1
+        assert len(history) == 2, history
         assert history[0].is_compaction is True
         assert history[0].content == result.content
+        assert history[1].sequence == history[0].sequence + 2
+        assert history[1].content.startswith(CONTINUED_MESSAGE_HEADER)
+        assert 'chapter 239:' in history[1].content
+        assert 'chapter 000:' not in history[1].content
         all_history = self.session.get_history(
             'TEST', only_since_last_compaction=False
         )
@@ -1302,6 +1281,44 @@ class TestAutocompact(unittest.IsolatedAsyncioTestCase):
             m.compacted_by for m in all_history if m.compacted_by
         }
         assert history[0].id in compacted
+
+    async def test_autocompact_tail_keeps_whole_messages_after_split(self):
+        self.session.config = {
+            'models': {'DEFAULT': MODEL},
+            'context_compaction_target': {'TEST': 100},
+        }
+        self.session.add_message(
+            MODEL, 'TEST', Message(role=Role.USER, content='a' * 400)
+        )
+        self.session.add_message(
+            MODEL, 'TEST', Message(role=Role.USER, content='b' * 400)
+        )
+        self.session.add_message(
+            MODEL, 'TEST', Message(role=Role.USER, content='c' * 40)
+        )
+        result, error = await autocompact(
+            self.session, self.client, 'TEST', debug=True, force=True,
+            request="Test", compaction_prompt_template=COMPACT_CONTROL,
+        )
+        assert result is not None
+        history = self.session.get_history('TEST')
+        # Split suffix of `b` sits immediately after the compaction;
+        # the whole `c` message follows in its appended row.
+        assert len(history) == 3, history
+        assert history[1].sequence == history[0].sequence + 2
+        assert history[1].content.startswith(CONTINUED_MESSAGE_HEADER)
+        assert _tail_content_of(history[1].content) == 'b' * 198
+        assert history[2].content == 'c' * 40
+        assert history[2].sequence > history[1].sequence
+        full = self.session.get_history(
+            'TEST', only_since_last_compaction=False
+        )
+        originals = [m for m in full if m.compacted_by == history[0].id]
+        assert len(originals) == 3, originals
+        assert {m.content for m in originals} == {
+            'a' * 400, 'b' * 400, 'c' * 40
+        }, originals
+        assert len({m.content for m in history}) == len(history), history
 
     async def _run_autocompact(
             self, adapter_name, *,

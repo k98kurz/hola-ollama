@@ -15,7 +15,7 @@ import packify
 
 if TYPE_CHECKING:
     from flying_state_machines import AsyncFSM
-    from hola.session.models import Task
+    from hola.session.models import Message as DBMessage, Task
 
 
 __all__ = [
@@ -180,17 +180,19 @@ class SessionProtocol(Protocol):
     def add_message(
             self, model: str, phase: str, message: Message,
             is_compaction: bool = False,
-        ) -> None:
-        """Add a message to conversation history for a phase."""
+        ) -> DBMessage:
+        """Add a message to conversation history for a phase and
+            return the saved message.
+        """
         ...
 
-    def insert_compaction(
+    def add_compaction(
             self, model: str, phase: str, content: str,
-            message_sequences: list[int],
-        ) -> str:
-        """Create a compaction message and mark the given message
-            sequences as compacted by it. Returns the compaction
-            message ID.
+            message_ids: list[str],
+        ) -> DBMessage:
+        """Append a compaction message for `phase` and mark the
+            given message rows as compacted by it. Returns the saved
+            compaction message.
         """
         ...
 
@@ -237,10 +239,12 @@ class SessionProtocol(Protocol):
         ...
 
     def set_compacted_marks(
-            self, compaction_id: str, message_ids: list[str]
+            self, compaction_id: str, message_ids: list[str],
+            phase: str | None = None,
         ) -> None:
         """Set the `compacted_by` column of the message rows with
-            the given IDs to the compaction message ID.
+            the given IDs to the compaction message ID. When `phase`
+            is given, rows outside that phase are left untouched.
         """
         ...
 
@@ -255,12 +259,14 @@ class SessionProtocol(Protocol):
         ...
 
     def get_tool_output(self, call_id: str) -> Message | None:
-        """Get the stored tool message for `call_id`, or `None`."""
+        """Get the newest stored tool message for `call_id`, or
+            `None`.
+        """
         ...
 
     def list_tool_outputs(self) -> dict[str, Message]:
         """Get every stored tool message as a dict keyed by
-            `call_id`.
+            `call_id`, preferring the newest row per call.
         """
         ...
 

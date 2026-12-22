@@ -464,99 +464,93 @@ class TestSessionDataStorage(unittest.TestCase):
         other = self.session.get_history("OTHER")
         assert other == [], other
 
-    def test_ripple_renumber(self):
-        """`ripple_renumber` shifts messages at or above a sequence
-            number and updates the cached sequence.
+    def test_add_compaction_appends_and_marks(self):
+        """Compaction appends a new row and marks only the selected
+            rows, never renumbering or inserting at an earlier slot.
         """
-        for i in range(4):
+        messages = [
             self.session.add_message(
                 MODEL, "TEST", OMessage(role=Role.USER, content=str(i))
             )
-        # sequences now 2,4,6,8; cache is 8
-        self.session.ripple_renumber(5)
-        history = self.session.get_history(
+            for i in range(3)
+        ]
+        first = self.session.add_compaction(
+            MODEL, "TEST", "summary one", [m.id for m in messages]
+        )
+        full = self.session.get_history(
             "TEST", only_since_last_compaction=False
         )
-        assert sorted(m.sequence for m in history) == [2, 4, 8, 10], history
-        assert self.session.sequence == 10, self.session.sequence
+        assert [m.sequence for m in full] == [2, 4, 6, 8], full
+        assert first.is_compaction is True, first
+        by_id = {m.id: m for m in full}
+        assert {by_id[m.id].compacted_by for m in messages} == {first.id}
+        assert [m.content for m in self.session.get_history("TEST")] == [
+            "summary one"
+        ]
 
-        self.session.ripple_renumber(100)
-        history = self.session.get_history(
+        retained = self.session.add_message(
+            MODEL, "TEST", OMessage(role=Role.USER, content="retained")
+        )
+        copy = self.session.add_message(
+            MODEL, "TEST", OMessage(role=Role.USER, content="retained")
+        )
+        second = self.session.add_compaction(
+            MODEL, "TEST", "summary two",
+            [first.id, retained.id, copy.id],
+        )
+        full = self.session.get_history(
             "TEST", only_since_last_compaction=False
         )
-        assert sorted(m.sequence for m in history) == [2, 4, 8, 10], history
+        by_id = {m.id: m for m in full}
+        assert [m.sequence for m in full] == [2, 4, 6, 8, 10, 12, 14], full
+        assert [m.sequence for m in full if m.is_compaction] == [8, 14], full
+        assert {by_id[m.id].compacted_by for m in messages} == {first.id}
+        assert by_id[first.id].compacted_by == second.id, by_id[first.id]
+        assert by_id[retained.id].compacted_by == second.id
+        assert by_id[copy.id].compacted_by == second.id
+        assert by_id[second.id].compacted_by is None, by_id[second.id]
+        assert [m.content for m in self.session.get_history("TEST")] == [
+            "summary two"
+        ]
 
-    def test_insert_compaction_selection_validation(self):
-        """`insert_compaction` rejects empty and all-compaction
-            selections without partial writes, and accepts the normal
-            autocompact shape of a prior compaction plus real messages.
-        """
-        for i in range(3):
-            self.session.add_message(
-                MODEL, "TEST", OMessage(role=Role.USER, content=str(i))
-            )
-        # sequences now 2,4,6
-        self.session.insert_compaction(MODEL, "TEST", "summary one", [2, 4, 6])
-        # compaction lands at 7; layout is 2,4,6,7
+    def test_add_compaction_rejects_empty_ids_without_writing(self):
         with self.assertRaises(ValueError):
-            self.session.insert_compaction(MODEL, "TEST", "dupe", [7])
-        with self.assertRaises(ValueError):
-            self.session.insert_compaction(MODEL, "TEST", "empty", [])
-        history = self.session.get_history(
-            "TEST", only_since_last_compaction=False
-        )
-        assert len([m for m in history if m.is_compaction]) == 1, history
-        assert sorted(m.sequence for m in history) == [2, 4, 6, 7], history
+            self.session.add_compaction(MODEL, "TEST", "orphan", [])
+        assert self.session.get_history("TEST") == []
 
-        self.session.add_message(
-            MODEL, "TEST", OMessage(role=Role.USER, content="new")
+    def test_add_compaction_only_marks_rows_of_its_phase(self):
+        mine = self.session.add_message(
+            MODEL, "TEST", OMessage(role=Role.USER, content="mine")
         )
-        # real message at 8; mixed selection is valid and lands at 9
-        self.session.insert_compaction(MODEL, "TEST", "summary two", [7, 8])
-        history = self.session.get_history(
-            "TEST", only_since_last_compaction=False
+        other = self.session.add_message(
+            MODEL, "OTHER", OMessage(role=Role.USER, content="other")
         )
-        assert sorted(m.sequence for m in history) == [2, 4, 6, 7, 8, 9], (
-            history)
-        assert [m.sequence for m in history if m.is_compaction] == [7, 9]
-        compacted = {m.sequence for m in history if m.compacted_by}
-        assert {7, 8} <= compacted, compacted
+        compaction = self.session.add_compaction(
+            MODEL, "TEST", "summary", [mine.id, other.id]
+        )
+        full = self.session.get_history(only_since_last_compaction=False)
+        by_id = {m.id: m for m in full}
+        assert by_id[mine.id].compacted_by == compaction.id
+        assert by_id[other.id].compacted_by is None, by_id[other.id]
 
-    def test_insert_compaction_ripple_on_collision(self):
-        """A collision at the natural compaction slot ripples the
-            messages above it forward by 2. The mixed selection here is
-            deliberately artificial: under the validated contract this
-            is the only reachable way to force the collision, so this
-            covers the safety net rather than a normal flow.
-        """
-        for i in range(5):
-            self.session.add_message(
-                MODEL, "TEST", OMessage(role=Role.USER, content=str(i))
-            )
-        # sequences now 2,4,6,8,10
-        self.session.insert_compaction(MODEL, "TEST", "summary one", [2, 4, 6])
-        # compaction lands at 7; layout is 2,4,6,7,8,10
-        # selecting already-compacted 6 plus 7 collides at candidate 8
-        self.session.insert_compaction(MODEL, "TEST", "summary two", [6, 7])
-        history = self.session.get_history(
-            "TEST", only_since_last_compaction=False
+    def test_tool_outputs_duplicate_call_id_prefers_newest(self):
+        first = self.session.add_tool_output(
+            MODEL, "TEST", "call_dup", "t", {"v": 1}
         )
-        seqs = [m.sequence for m in history]
-        assert sorted(seqs) == [2, 4, 6, 7, 8, 10, 12], seqs
-        assert len(seqs) == len(set(seqs)), seqs
-        assert [m.sequence for m in history if m.is_compaction] == [7, 8]
-        compacted = {m.sequence for m in history if m.compacted_by}
-        assert {6, 7} <= compacted, compacted
+        second = self.session.add_tool_output(
+            MODEL, "TEST", "call_dup", "t", {"v": 2}
+        )
+        assert self.session.get_tool_output("call_dup").sequence == (
+            second.sequence
+        )
+        outputs = self.session.list_tool_outputs()
+        assert outputs["call_dup"].sequence == second.sequence, outputs
+        assert outputs["call_dup"].content != first.content, outputs
 
-        self.session.add_message(
-            MODEL, "TEST", OMessage(role=Role.USER, content="after ripple")
-        )
-        history = self.session.get_history(
-            "TEST", only_since_last_compaction=False
-        )
-        seqs = [m.sequence for m in history]
-        assert sorted(seqs) == [2, 4, 6, 7, 8, 10, 12, 14], seqs
-        assert len(seqs) == len(set(seqs)), seqs
+    def test_add_message_preserves_measured_tokens(self):
+        msg = OMessage(role=Role.USER, content="dense", tokens=3000)
+        saved = self.session.add_message(MODEL, "TEST", msg)
+        assert saved.tokens == 3000, saved.tokens
 
     def test_metadata_crud(self):
         """Test metadata set, get, list, delete operations."""

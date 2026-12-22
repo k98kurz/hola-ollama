@@ -185,79 +185,27 @@ class Session:
             details = {**details, **message.details}
         m.details = details
         m.estimated_tokens = estimate_tokens(m)
+        if message.tokens:
+            m.tokens = message.tokens
         m.save()
         return m
 
-    def ripple_renumber(self, start_sequence: int, increment: int = 2) -> None:
-        """Pulls all messages with a sequence greater than or equal to
-            `start_sequence`, adds `increment` to each sequence number,
-            then saves them back to the database. Useful for resolving
-            collisions during compactions. Updates the cached
-            `self.sequence` so later appends cannot collide with the
-            shifted messages.
-        """
-        type_assert(type(start_sequence) is int, 'start_sequence must be int')
-        type_assert(type(increment) is int, 'increment must be int')
-        messages = self.dbsession.messages().query().greater_or_equal(
-            'sequence', start_sequence
-        ).order_by('sequence', 'desc').get()
-        for m in messages:
-            m.sequence += increment
-            m.save()
-        self.sequence = max(
-            self.sequence, max((m.sequence for m in messages), default=0)
-        )
-
-    def insert_compaction(
+    def add_compaction(
             self, model: str, phase: str, content: str,
-            message_sequences: list[int],
-        ) -> str:
-        """Create a compaction message and mark the given message
-            sequences as compacted by it. Returns the compaction
-            message ID. The selection must contain at least one
-            non-compaction message of the phase; otherwise a
-            `ValueError` is raised. When the natural slot after the
-            newest selected message is occupied, the messages at and
-            above it are rippled forward by 2 to make room.
+            message_ids: list[str],
+        ) -> DBMessage:
+        """Append a compaction message for `phase` and mark the
+            given message rows as compacted by it. Returns the saved
+            compaction message.
         """
-        value_assert(message_sequences, 'message_sequences cannot be empty')
-        non_compaction = self.dbsession.messages().query().equal(
-            'phase', phase
-        ).is_in(
-            'sequence', message_sequences
-        ).equal(
-            'is_compaction', False
-        ).first()
-        value_assert(
-            non_compaction is not None,
-            f"cannot compact only compaction messages for phase "
-            f"'{phase}': {message_sequences}"
+        value_assert(message_ids, 'message_ids cannot be empty')
+        m = self.add_message(
+            model, phase,
+            OMessage(role=Role.SYSTEM, content=content, is_compaction=True),
+            is_compaction=True,
         )
-        candidate = max(message_sequences) + 1
-        collision = self.dbsession.messages().query().equal(
-            'sequence', candidate
-        ).first()
-        if collision is not None:
-            self.ripple_renumber(candidate)
-        m = DBMessage({
-            'session_id': self.session_id,
-            'sequence': candidate,
-            'role': Role.SYSTEM.value,
-            'model': model,
-            'phase': phase,
-            'content': content,
-            'is_compaction': True,
-        })
-        m.estimated_tokens = estimate_tokens(m)
-        m.save()
-
-        self.dbsession.messages().query().equal(
-            'phase', phase
-        ).is_in(
-            'sequence', message_sequences
-        ).update({'compacted_by': m.id})
-
-        return m.id
+        self.set_compacted_marks(m.id, message_ids, phase)
+        return m
 
     def get_history(
             self, phase: str | None = None, model: str | None = None,
@@ -367,16 +315,19 @@ class Session:
         return [row.id for row in rows]
 
     def set_compacted_marks(
-            self, compaction_id: str, message_ids: list[str]
+            self, compaction_id: str, message_ids: list[str],
+            phase: str | None = None,
         ) -> None:
         """Set the `compacted_by` column of the message rows with
-            the given IDs to the compaction message ID.
+            the given IDs to the compaction message ID. When `phase`
+            is given, rows outside that phase are left untouched.
         """
         value_assert(compaction_id, 'compaction_id cannot be empty')
         value_assert(message_ids, 'message_ids cannot be empty')
-        self.dbsession.messages().query().is_in(
-            'id', message_ids
-        ).update({'compacted_by': compaction_id})
+        sqb = self.dbsession.messages().query().is_in('id', message_ids)
+        if phase is not None:
+            sqb.equal('phase', phase)
+        sqb.update({'compacted_by': compaction_id})
 
     def add_tool_output(
             self, model: str, phase: str, call_id: str,
@@ -396,19 +347,21 @@ class Session:
         return message
 
     def get_tool_output(self, call_id: str) -> OMessage | None:
-        """Get the stored tool message for `call_id`, or `None`."""
+        """Get the newest stored tool message for `call_id`, or
+            `None`.
+        """
         m = self.dbsession.messages().query().equal(
             'call_id', call_id
-        ).first()
+        ).order_by('sequence', 'desc').first()
         return _db_to_omessage(m) if m else None
 
     def list_tool_outputs(self) -> dict[str, OMessage]:
         """Get every stored tool message as a dict keyed by
-            `call_id`.
+            `call_id`, preferring the newest row per call.
         """
         sqb = self.dbsession.messages().query().equal(
             'role', Role.TOOL.value
-        )
+        ).order_by('sequence', 'asc')
         return {m.call_id: _db_to_omessage(m) for m in sqb.get()}
 
     def _create_fsm_autosave_hook(self) -> Callable:

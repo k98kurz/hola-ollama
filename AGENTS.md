@@ -20,6 +20,8 @@ source venv/bin/activate  # REQUIRED before ALL Python commands
 
 # Testing & Building Convention
 
+- Use a TDD approach: first change the test and verify it fails; then update the
+  code and make sure it passes; then, if relevant, refactor
 - Do NOT embed magic strings/values throughout control logic.
 - Do NOT create infinite constants for strings or numbers that appear in only one
   or two places. Constants are for control logic, i.e. `if` conditions.
@@ -70,13 +72,18 @@ source venv/bin/activate  # REQUIRED before ALL Python commands
 - Tries ALWAYS equals retries + 1.
 - Do NOT make unauthorized edits to tickets. Update ONLY the ticket status.
 - When you add or delete a test, update the test count in readme.md; use
-  `scripts/count_tests.py`
+  `python scripts/count_tests.py | tail -1`
 
 ## Tool Construction Rules
 
 - Use type_assert and value_assert within tool bodies
 - Do NOT raise ToolExecutionError within a tool body for type or value checking
 - ToolExecutionError is for the tool execution *system* to raise, NOT tools
+
+## Compaction and Conversation History
+
+- DO NOT INSERT MESSAGES
+- HISTORIES ARE APPEND ONLY
 
 ## Agent Memory
 

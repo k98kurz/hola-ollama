@@ -8,10 +8,14 @@ from hola.client import BaseClient, ClientConfig
 from hola.cui.basic import AGENT_PHASE, ChatHarness, Console
 from hola.cui.basic import ainput
 from hola.ollama.client import OllamaClient
+from hola.session.compaction import (
+    CONTINUED_MESSAGE_HEADER, _serialize_recent_user_messages,
+    truncate_compaction_context,
+)
 from hola.session import Session
 from hola.session.storage import initialize
 from hola.tools import get_tool, tool
-from hola.types import Role
+from hola.types import Message, Role
 from pathlib import Path
 import asyncio
 import importlib.util
@@ -201,7 +205,7 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
     async def test_compact_command(self):
         self.session.config = {
             'models': {'DEFAULT': TEST_MODEL},
-            'context_compaction_target': {AGENT_PHASE: 1},
+            'context_compaction_target': {AGENT_PHASE: 16},
         }
         harness = self.make_harness()
         await self.run_turns(harness, ["hello"])
@@ -216,11 +220,13 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
             AGENT_PHASE, only_since_last_compaction=False
         )
         assert full[0].content == "hello", full
-        assert full[1].is_compaction, full
-        assert full[1].model == TEST_MODEL, full[1].model
-        assert full[0].compacted_by == full[1].id, full[0]
-        # The assistant reply is inside the target and stays unmarked.
-        assert full[2].compacted_by is None, full[2]
+        assert full[1].content == full[3].content, full
+        assert full[2].is_compaction, full
+        assert full[2].model == TEST_MODEL, full[2].model
+        assert full[0].compacted_by == full[2].id, full[0]
+        assert full[1].compacted_by == full[2].id, full[1]
+        # The appended assistant tail row stays unmarked.
+        assert full[3].compacted_by is None, full[3]
         recent = self.session.get_history(AGENT_PHASE)
         assert [m.content for m in harness.history] == [
             m.content for m in recent
@@ -235,7 +241,7 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
     async def test_compact_command_with_context(self):
         self.session.config = {
             'models': {'DEFAULT': TEST_MODEL},
-            'context_compaction_target': {AGENT_PHASE: 1},
+            'context_compaction_target': {AGENT_PHASE: 5},
         }
         harness = self.make_harness()
         await self.run_turns(harness, ["hello"])
@@ -315,9 +321,15 @@ class TestHarnessAutocompact(unittest.IsolatedAsyncioTestCase):
             out = ainput.stdout.getvalue()
             assert "[context] history compacted" in out, out
             recent = self.session.get_history(AGENT_PHASE)
-            assert [m.is_compaction for m in recent] == [True, False], (
-                recent
-            )
+            # The oversized user message is split; its continuation
+            # sits between the summary and the reply.
+            assert [m.is_compaction for m in recent] == [
+                True, False, False
+            ], recent
+            assert recent[1].content.startswith(
+                CONTINUED_MESSAGE_HEADER
+            ), recent[1].content[:80]
+            assert recent[1].sequence == recent[0].sequence + 2
             full = self.session.get_history(
                 AGENT_PHASE, only_since_last_compaction=False
             )
@@ -332,7 +344,7 @@ class TestHarnessAutocompact(unittest.IsolatedAsyncioTestCase):
             assert "[context] history compacted" not in out, out
             recent = self.session.get_history(AGENT_PHASE)
             assert [m.is_compaction for m in recent] == [
-                True, False, False, False
+                True, False, False, False, False
             ], recent
             base_tokens, base_sequence = self.session.get_token_baseline(
                 AGENT_PHASE
@@ -371,16 +383,16 @@ class TestHarnessAutocompact(unittest.IsolatedAsyncioTestCase):
 
             recent = self.session.get_history(AGENT_PHASE)
             assert [m.is_compaction for m in recent] == [
-                True, False, False, False, False, False, False
+                True, False, False, False, False, False
             ], recent
             assert [m.role for m in recent[1:]] == [
-                Role.TOOL, Role.ASSISTANT, Role.TOOL,
                 Role.ASSISTANT, Role.TOOL, Role.ASSISTANT,
+                Role.TOOL, Role.ASSISTANT,
             ], recent
-            assert recent[2].tool_calls, recent[2].tool_calls
-            assert recent[4].tool_calls, recent[4].tool_calls
-            assert not recent[6].tool_calls, recent[6].tool_calls
-            assert recent[1].tool_name == "harness_db_echo"
+            assert recent[1].tool_calls, recent[1].tool_calls
+            assert recent[3].tool_calls, recent[3].tool_calls
+            assert not recent[5].tool_calls, recent[5].tool_calls
+            assert recent[2].tool_name == "harness_db_echo"
 
             full = self.session.get_history(
                 AGENT_PHASE, only_since_last_compaction=False
@@ -391,6 +403,63 @@ class TestHarnessAutocompact(unittest.IsolatedAsyncioTestCase):
             worker.cancel()
             with suppress(asyncio.CancelledError):
                 await worker
+
+
+class TestCompactionContext(unittest.TestCase):
+    """Compaction context is built from the last five user messages,
+        each truncated to roughly 1000 chars.
+    """
+    def setUp(self):
+        initialize(True)
+        self.session = Session('compaction_context', portable=True)
+
+    def tearDown(self):
+        self.session.delete()
+        hola_dir = Path.cwd() / ".hola"
+        if hola_dir.exists():
+            shutil.rmtree(hola_dir)
+
+    def _add(self, role, content):
+        self.session.add_message(
+            TEST_MODEL, AGENT_PHASE, Message(role=role, content=content)
+        )
+
+    def test_truncate_short_message_unchanged(self):
+        assert truncate_compaction_context('hello') == 'hello'
+        assert truncate_compaction_context('a' * 1000) == 'a' * 1000
+
+    def test_truncate_drops_whole_chunks(self):
+        result = truncate_compaction_context('word ' * 400)
+        assert result.endswith('...'), result[-20:]
+        assert len(result) <= 1003, len(result)
+        assert result[:-3].endswith('word'), result[-20:]
+
+    def test_truncate_single_long_token_hard_cuts(self):
+        result = truncate_compaction_context('x' * 2000)
+        assert result == 'x' * 1000 + '...'
+
+    def test_build_request_uses_last_five_user_messages(self):
+        for i in range(7):
+            self._add(Role.USER, f'msg {i}')
+            self._add(Role.ASSISTANT, f'reply {i}')
+        request = _serialize_recent_user_messages(self.session, AGENT_PHASE)
+        assert request == '\n\n'.join(
+            f'[user]: msg {i}' for i in range(2, 7)
+        ), request
+
+    def test_build_request_truncates_long_messages(self):
+        self._add(Role.USER, 'word ' * 400)
+        request = _serialize_recent_user_messages(self.session, AGENT_PHASE)
+        assert request is not None
+        assert request.startswith('[user]: '), request
+        assert request.endswith('...'), request[-20:]
+        assert len(request) <= len('[user]: ') + 1003, len(request)
+
+    def test_build_request_none_without_user_messages(self):
+        self._add(Role.ASSISTANT, 'reply only')
+        assert _serialize_recent_user_messages(
+            self.session, AGENT_PHASE
+        ) is None
 
 
 if __name__ == "__main__":

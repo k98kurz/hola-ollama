@@ -3,7 +3,7 @@ Compaction logic for managing conversation context.
 """
 
 from collections.abc import Awaitable, Callable
-from hola.context import calculate_context_size
+from hola.context import calculate_context_size, estimate_tokens
 from hola.errors import retry_with_backoff, type_assert, value_assert
 from hola.prompts.adapters import ADAPTERS
 from hola.prompts.generators import generate_prompt
@@ -68,6 +68,16 @@ def get_target(session: SessionProtocol, phase: str) -> int | float:
     )
 
 
+def get_reserve(session: SessionProtocol, phase: str) -> int | float:
+    """Returns the portion of the compaction target reserved for
+        the summary message itself: the lesser of 1024 and 0.25 of
+        the target, overridable via `context_compaction_reserve`.
+    """
+    target = get_target(session, phase)
+    default = min(1024, DEFAULT_COMPACTION_RESERVE_RATIO * target)
+    return session.config.get('context_compaction_reserve', default)
+
+
 def check_context_threshold(session: SessionProtocol, phase: str) -> bool:
     """Check if current phase context exceeds threshold. When a
         measured token baseline exists for the phase, it anchors the
@@ -86,29 +96,113 @@ def check_context_threshold(session: SessionProtocol, phase: str) -> bool:
     return context_size >= threshold
 
 
-def get_messages_to_compact(
-        session: SessionProtocol, phase: str
-    ) -> list[Message]:
-    """Returns the messages that should be compacted: everything
-        older than the newest messages that fit within the compaction
-        target for the phase. The pool is the phase history since its
-        last compaction, including that compaction message, which may
-        be folded into the new summary. The newest message is always
-        retained, even when it alone exceeds the target.
+def format_user_messages(contents: list[str]) -> str:
+    """Formats user message contents as `[user]:` lines joined by
+        blank lines.
+    """
+    return '\n\n'.join(f'[user]: {c}' for c in contents)
+
+
+def truncate_compaction_context(text: str, limit: int = 1000) -> str:
+    """Truncates `text` to `limit` characters at a whitespace
+        boundary, appending '...'. A single unbroken token longer
+        than `limit` is hard-cut.
+    """
+    if len(text) <= limit:
+        return text
+    candidate = text[:limit + 100]
+    while len(candidate) > limit:
+        idx = max(candidate.rfind(' '), candidate.rfind('\n'))
+        if idx <= 0:
+            return text[:limit] + '...'
+        candidate = candidate[:idx]
+    return candidate.rstrip() + '...'
+
+
+def _tool_units(messages: list[Message]) -> list[list[Message]]:
+    """Bundles an assistant message carrying `tool_calls` with the
+        consecutive tool-result messages answering those calls into
+        atomic units; all other messages are singleton units.
+    """
+    units: list[list[Message]] = []
+    i = 0
+    while i < len(messages):
+        m = messages[i]
+        if m.role is Role.ASSISTANT and m.tool_calls:
+            call_ids = {tc.call_id for tc in m.tool_calls}
+            group = [m]
+            j = i + 1
+            while  (   j < len(messages)
+                    and messages[j].role is Role.TOOL
+                    and messages[j].call_id in call_ids
+                ):
+                group.append(messages[j])
+                j += 1
+            units.append(group)
+            i = j
+        else:
+            units.append([m])
+            i += 1
+    return units
+
+
+def partition_history(
+        session: SessionProtocol, phase: str, extra_reserve: int = 0
+    ) -> tuple[list[Message], list[Message]]:
+    """Splits the phase history into the messages to compact and a
+        retained tail. The tail is filled from the newest unit
+        backwards up to the compaction target minus the summary
+        reserve and `extra_reserve`; an assistant message with its
+        tool results forms one atomic unit that is never split. When
+        a singleton message in the tail does not fit whole, its
+        continuation is retained as a synthetic message (`id` None)
+        placed before the whole retained messages, while the full
+        message is still sent for compaction. A compaction message
+        is never split. Tail entries are appended as new rows, while
+        their originals (which keep their `id`) are marked as
+        compacted.
     """
     target = get_target(session, phase)
+    budget = target - get_reserve(session, phase) - extra_reserve
     messages = session.get_history(phase)
+    units = _tool_units(messages)
+    retained: list[list[Message]] = []
     retained_total = 0
-    keep_from = len(messages)
-    for i in range(len(messages) - 1, -1, -1):
-        size = calculate_context_size([messages[i]])
-        if  (   retained_total + size > target
-                and i != len(messages) - 1
-            ):
-            break
-        retained_total += size
-        keep_from = i
-    return messages[:keep_from]
+    boundary = None
+    boundary_size = 0
+    for k in range(len(units) - 1, -1, -1):
+        unit = units[k]
+        size = sum(calculate_context_size([m]) for m in unit)
+        if retained_total + size <= budget:
+            retained.append(unit)
+            retained_total += size
+            continue
+        boundary = k
+        boundary_size = size
+        break
+    if boundary is None:
+        return [], [m for u in reversed(retained) for m in u]
+    to_compact = [m for u in units[:boundary] for m in u]
+    to_compact.extend(units[boundary])
+    tail = [m for u in reversed(retained) for m in u]
+    if len(units[boundary]) > 1:
+        return to_compact, tail
+    message = units[boundary][0]
+    remaining = budget - retained_total
+    if message.is_compaction or remaining <= 0:
+        return to_compact, tail
+    chars = len(message.content) + message.extra_context_chars()
+    density = min(max(chars / boundary_size, 0.5), 8.0)
+    _, tail_section = split_message(message, int(remaining * density))
+    body = tail_section[len(CONTINUED_MESSAGE_HEADER) + 1:].split('\n\n', 1)[0]
+    if not body:
+        return to_compact, tail
+    tail.insert(0, Message(
+        role=message.role, content=tail_section, model=message.model,
+        sequence=message.sequence, tool_name=message.tool_name,
+        call_id=message.call_id,
+    ))
+    return to_compact, tail
 
 
 def _format_digest_value(value: object) -> str:
@@ -235,46 +329,6 @@ def split_message(
     return head, tail_section
 
 
-def split_oversized_last_message(
-        session: SessionProtocol, phase: str, to_compact: list[Message],
-    ) -> tuple[list[Message], str | None]:
-    """Splits the phase's most recent message when retaining it whole
-        would keep the context over the threshold after compaction.
-        Returns the updated compaction selection plus the tail section
-        to append to the compaction message content, or `None` for the
-        tail section when no split is needed.
-    """
-    history = session.get_history(phase)
-    if not history:
-        return to_compact, None
-    last = history[-1]
-    if last.is_compaction:
-        return to_compact, None
-    threshold = get_threshold(session, phase)
-    reserve = session.config.get('context_compaction_reserve')
-    if reserve is None:
-        reserve = DEFAULT_COMPACTION_RESERVE_RATIO * get_target(
-            session, phase
-        )
-    reserve = min(reserve, threshold / 2)
-    selected = {m.sequence for m in to_compact}
-    other_retained = sum(
-        calculate_context_size([m]) for m in history
-        if m.sequence not in selected and m.sequence != last.sequence
-    )
-    budget = threshold - reserve - other_retained
-    last_size = calculate_context_size([last])
-    if budget <= 0 or last_size <= budget:
-        return to_compact, None
-    chars = len(last.content) + last.extra_context_chars()
-    density = min(max(chars / last_size, 0.5), 8.0)
-    retain_chars = int(budget * density)
-    head, tail_section = split_message(last, retain_chars)
-    updated = [m for m in to_compact if m.sequence != last.sequence]
-    updated.append(head)
-    return updated, tail_section
-
-
 def render_transcript(
         messages: list[Message], *,
         include_tool_content: bool = True,
@@ -356,17 +410,18 @@ def _resolve_compaction_content(
 def _serialize_recent_user_messages(
         session: SessionProtocol, phase: str
     ) -> str | None:
-    """Serialize the five most recent user messages for a phase as a
-        JSON list of contents. Returns `None` when the phase has no
-        user messages.
+    """Serialize the five most recent user messages for a phase as
+        `[user]:` lines, each truncated to roughly 1000 characters.
+        Returns `None` when the phase has no user messages.
     """
     history = session.get_history(phase)
     contents = [
-        m.content for m in history if m.role is Role.USER
+        truncate_compaction_context(m.content)
+        for m in history if m.role is Role.USER
     ][-5:]
     if not contents:
         return None
-    return json.dumps(contents)
+    return format_user_messages(contents)
 
 
 async def autocompact(
@@ -390,24 +445,19 @@ async def autocompact(
     if not force and not check_context_threshold(session, phase):
         return None, None
 
-    history = session.get_history(phase)
-    if len(history) == 1 and history[0].is_compaction:
-        return None, None
-    messages = get_messages_to_compact(session, phase)
-    messages, tail_section = split_oversized_last_message(
-        session, phase, messages
-    )
-    if not messages:
-        return None, None
-    if  (   tail_section is None
-            and len(messages) == 1
-            and messages[0].is_compaction
-        ):
-        return None, None
     if not kwargs.get('request'):
         request = _serialize_recent_user_messages(session, phase)
         if request:
             kwargs['request'] = request
+    request = kwargs.get('request')
+    block = f'<context>\n{request}\n</context>\n\n' if request else ''
+    extra_reserve = (
+        estimate_tokens(Message(role=Role.SYSTEM, content=block))
+        if block else 0
+    )
+    messages, tail = partition_history(session, phase, extra_reserve)
+    if not messages or all(m.is_compaction for m in messages):
+        return None, None
     models_config = session.config.get('models', {})
     model = models_config.get('COMPACTION') or models_config.get('DEFAULT')
     if model is None:
@@ -460,12 +510,18 @@ async def autocompact(
         if error is None:
             error = RuntimeError('compaction returned empty content')
         content = COMPACTION_FAILED_MESSAGE
-    if tail_section is not None:
-        content = f'{content}\n\n{tail_section}'
+    content = f'{block}{content}'
 
-    sequences = [m.sequence for m in messages]
-    session.insert_compaction(model, phase, content, sequences)
+    message_ids = [
+        m.id for m in [*messages, *tail] if m.id is not None
+    ]
+    compaction = session.add_compaction(
+        model, phase, content, message_ids
+    )
+    for tail_message in tail:
+        session.add_message(model, phase, tail_message)
     session.reset_token_baseline(phase)
     return Message(
-        role=Role.SYSTEM, content=content, model=model, is_compaction=True
+        role=Role.SYSTEM, content=content, model=model, is_compaction=True,
+        id=compaction.id, sequence=compaction.sequence,
     ), error

@@ -811,9 +811,9 @@ class TestRollbackRollforward(unittest.IsolatedAsyncioTestCase):
             compaction message.
         """
         history = self.session.get_history(AGENT_PHASE)
-        self.session.insert_compaction(
+        self.session.add_compaction(
             TEST_MODEL, AGENT_PHASE, "summary",
-            [m.sequence for m in history],
+            [m.id for m in history],
         )
         harness.history = self.session.get_history(AGENT_PHASE)
         return harness.history[0]
@@ -889,47 +889,53 @@ class TestRollbackRollforward(unittest.IsolatedAsyncioTestCase):
     async def test_exact_marks_across_multiple_compactions(self):
         """Rolling back past a second compaction and forward again
             must restore each compaction's exact mark set: rows
-            marked by the first compaction keep its id, rows the
-            second compaction never selected stay unmarked, and the
-            compaction rows themselves stay unmarked.
+            marked by the first compaction keep its id, rows marked
+            by the second compaction (including the original row of
+            the re-appended tail) get its id, and neither compaction
+            row is marked.
         """
         harness = self.seed_turns(1)
         first = self.compact(harness)
         self.add_turn(1)
         self.add_turn(2)
         window = self.session.get_history(AGENT_PHASE)
-        selected = [
-            m.sequence for m in window
-            if m.content in ("u1", "a1", "u2")
-        ]
-        self.session.insert_compaction(
-            TEST_MODEL, AGENT_PHASE, "summary two", selected
+        second = self.session.add_compaction(
+            TEST_MODEL, AGENT_PHASE, "summary two",
+            [m.id for m in window],
+        )
+        self.session.add_message(
+            TEST_MODEL, AGENT_PHASE,
+            Message(role=Role.ASSISTANT, content="a2"),
         )
         harness.history = self.session.get_history(AGENT_PHASE)
         assert [m.content for m in harness.history] == [
             "summary two", "a2",
-        ]
-        second_id = harness.history[0].id
+        ], harness.history
 
         def marks_by_content():
             full = self.session.get_history(
                 AGENT_PHASE, only_since_last_compaction=False
             )
-            return {m.content: m.compacted_by for m in full}
+            marks = {}
+            for m in full:
+                marks.setdefault(m.content, []).append(m.compacted_by)
+            return marks
 
         marks = marks_by_content()
-        assert marks["u0"] == first.id, marks
-        assert marks["u1"] == second_id, marks
-        assert marks["a2"] is None, marks
+        assert marks["u0"] == [first.id], marks
+        assert marks["u1"] == [second.id], marks
+        assert marks["a2"] == [second.id, None], marks
 
         out = await self.run_command(harness, "/rollback")
         assert "rolled back past compaction" in out, out
-        assert "3 messages restored" in out, out
+        assert "4 messages restored" in out, out
         marks = marks_by_content()
-        assert marks["u0"] == first.id, marks
-        assert marks["u1"] is None, marks
-        assert marks["a1"] is None, marks
-        assert marks["u2"] is None, marks
+        assert marks["u0"] == [first.id], marks
+        assert marks["a0"] == [first.id], marks
+        assert marks["u1"] == [None], marks
+        assert marks["a1"] == [None], marks
+        assert marks["u2"] == [None], marks
+        assert marks["a2"] == [None], marks
 
         out = await self.run_command(harness, "/rollforward")
         assert "rolled forward 2 messages" in out, out
@@ -938,14 +944,14 @@ class TestRollbackRollforward(unittest.IsolatedAsyncioTestCase):
             "summary two", "a2",
         ]
         marks = marks_by_content()
-        assert marks["u0"] == first.id, marks
-        assert marks["a0"] == first.id, marks
-        assert marks["u1"] == second_id, marks
-        assert marks["a1"] == second_id, marks
-        assert marks["u2"] == second_id, marks
-        assert marks["a2"] is None, marks
-        assert marks["summary"] is None, marks
-        assert marks["summary two"] is None, marks
+        assert marks["u0"] == [first.id], marks
+        assert marks["a0"] == [first.id], marks
+        assert marks["u1"] == [second.id], marks
+        assert marks["a1"] == [second.id], marks
+        assert marks["u2"] == [second.id], marks
+        assert marks["a2"] == [second.id, None], marks
+        assert marks["summary"] == [second.id], marks
+        assert marks["summary two"] == [None], marks
 
     async def test_buffer_cleared_by_submit_and_clear(self):
         harness = self.seed_turns(2)
