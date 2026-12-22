@@ -15,8 +15,10 @@ from hola.session import (
     create_session, delete_session, get_target, get_threshold,
     list_sessions_with_names, session_exists
 )
-from hola.session.exceptions import SessionNotFoundError
-from hola.tools.core import execute_tool_call
+from hola.session.exceptions import (
+    SessionAlreadyExistsError, SessionNotFoundError
+)
+from hola.tools.core import execute_tool_call, get_tool, list_tools
 from hola.tools.types import ToolCall, ToolCallFunction
 from hola.types import Message, RollbackEntry, Role, SessionProtocol
 import asyncio
@@ -178,6 +180,47 @@ def _capture_marks(
         if m.is_compaction:
             marks[m.id] = session.get_compacted_marks(m.id)
     return marks
+
+
+def _import_webfetch():
+    import hola.tools.webfetch
+
+
+def _import_websearch():
+    import hola.tools.websearch
+
+
+OPTIONAL_TOOLS = {
+    'websearch': _import_websearch,
+    'webfetch': _import_webfetch,
+}
+
+
+def _parse_csv_names(text: str) -> list[str]:
+    """Parse the comma-separated names after a slash command word."""
+    parts = text.split(None, 1)
+    if len(parts) < 2:
+        return []
+    return list(dict.fromkeys(
+        name.strip() for name in parts[1].split(',') if name.strip()
+    ))
+
+
+def _parse_new_kwargs(rest: str) -> tuple[str | None, str | None]:
+    """Parse `id=`/`name=` kwargs from the text after `/session new`.
+        `name=` consumes the rest of the line; unknown or bare tokens
+        are ignored and empty values count as absent.
+    """
+    session_id = None
+    name = None
+    tokens = rest.split()
+    for i, token in enumerate(tokens):
+        if token.startswith("id="):
+            session_id = token[3:] or None
+        elif token.startswith("name=") and token[5:]:
+            name = " ".join([token[5:], *tokens[i + 1:]]).strip() or None
+            break
+    return session_id, name
 
 
 async def _show_context_config(harness: "ChatHarness") -> None:
@@ -536,6 +579,76 @@ def register_slash_commands(harness: "ChatHarness") -> None:
             lines.append(f"{t.name}: {json.dumps(params, indent=1)}")
         await harness.console.write_stream("\n".join(lines) + "\n")
 
+    @harness.slash(
+        "loadtool", "load/whitelist a tool: /loadtool "
+        "<name>[, <name>...]"
+    )
+    async def loadtool(text: str):
+        if await refuse_if_busy(harness):
+            return
+        names = _parse_csv_names(text)
+        if not names:
+            await harness.console.write_stream(
+                "usage: /loadtool <name>[, <name>...]" + "\n"
+            )
+            return
+        for name in names:
+            if any(t.name == name for t in harness.tools):
+                await harness.console.write_stream(
+                    f"already loaded: {name}" + "\n"
+                )
+                continue
+            td = get_tool(name)
+            if td is None and name in OPTIONAL_TOOLS:
+                try:
+                    OPTIONAL_TOOLS[name]()
+                except ImportError:
+                    await harness.console.write_stream(
+                        f"failed to import optional tool {name}; "
+                        "likely missing an optional dependency" + "\n"
+                    )
+                    continue
+                td = get_tool(name)
+            if td is None:
+                available = [t.name for t in list_tools()]
+                available.extend(
+                    n for n in OPTIONAL_TOOLS if n not in available
+                )
+                await harness.console.write_stream(
+                    f"unknown tool: {name}; available: "
+                    f"{', '.join(available)}" + "\n"
+                )
+                continue
+            harness.tools.append(td)
+            await harness.console.write_stream(f"loaded: {name}" + "\n")
+
+    @harness.slash(
+        "unloadtool", "unload/unwhitelist a tool: /unloadtool "
+        "<name>[, <name>...]"
+    )
+    async def unloadtool(text: str):
+        if await refuse_if_busy(harness):
+            return
+        names = _parse_csv_names(text)
+        if not names:
+            await harness.console.write_stream(
+                "usage: /unloadtool <name>[, <name>...]" + "\n"
+            )
+            return
+        for name in names:
+            present = any(t.name == name for t in harness.tools)
+            harness.tools[:] = [
+                t for t in harness.tools if t.name != name
+            ]
+            if present:
+                await harness.console.write_stream(
+                    f"unloaded: {name}" + "\n"
+                )
+            else:
+                await harness.console.write_stream(
+                    f"not loaded: {name}" + "\n"
+                )
+
     @harness.slash("clear", "clear the current session's history")
     async def clear(_: str):
         if await refuse_if_busy(harness):
@@ -614,31 +727,15 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         harness.session.config = config
         await _show_context_config(harness)
 
-    @harness.slash("new", "start a new session")
-    async def new(_: str):
-        if await refuse_if_busy(harness):
-            return
-        portable = harness.session.portable
-        sess = create_session(portable=portable)
-        configure_new_session(
-            sess, harness.model, _carry_max_context(harness),
-            _carry_phase_instructions(harness),
-            _carry_harness_config(harness)
-        )
-        await harness.rebind_session(sess)
-        await harness.console.write_stream(
-            f"started new session {sess.session_id}" + "\n"
-        )
-
     @harness.slash(
         "session", "manage sessions: /session "
-        "[list|name {str}|rm {id}|switch {id}]"
+        "[new [id={id}] [name={name}]|list|name {str}|rm {id}|switch {id}]"
     )
     async def session(text: str):
         portable = harness.session.portable
         parts = text.split(maxsplit=2)
         sub = parts[1] if len(parts) > 1 else ""
-        if (   sub in ("name", "rm", "switch")
+        if (   sub in ("new", "name", "rm", "switch")
                 and await refuse_if_busy(harness)
             ):
             return
@@ -651,6 +748,36 @@ def register_slash_commands(harness: "ChatHarness") -> None:
             await harness.console.write_stream("recent:" + "\n")
             for sid, name in sorted(pairs)[-5:]:
                 await harness.console.write_stream(f"  {sid} {name or ''}" + "\n")
+            return
+        if sub == "new":
+            session_id, name = _parse_new_kwargs(
+                parts[2] if len(parts) > 2 else ""
+            )
+            try:
+                sess = create_session(
+                    portable=portable, session_id=session_id
+                )
+            except SessionAlreadyExistsError:
+                await harness.console.write_stream(
+                    f"session '{session_id}' already exists" + "\n"
+                )
+                return
+            configure_new_session(
+                sess, harness.model, _carry_max_context(harness),
+                _carry_phase_instructions(harness),
+                _carry_harness_config(harness)
+            )
+            if name:
+                sess.name = name
+            await harness.rebind_session(sess)
+            if name:
+                await harness.console.write_stream(
+                    f"started new session {sess.session_id} ({name})" + "\n"
+                )
+            else:
+                await harness.console.write_stream(
+                    f"started new session {sess.session_id}" + "\n"
+                )
             return
         if sub == "list":
             pairs = list_sessions_with_names(portable)
@@ -725,7 +852,8 @@ def register_slash_commands(harness: "ChatHarness") -> None:
             )
             return
         await harness.console.write_stream(
-            "usage: /session [list|name [str]|rm {id}|switch {id}]" + "\n"
+            "usage: /session [new [id={id} [name={name}]]|list|"
+            "name [str]|rm {id}|switch {id}]" + "\n"
         )
 
     @harness.slash("block", "enter block input mode")
