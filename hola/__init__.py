@@ -16,6 +16,11 @@ from hola.tools import (
     execute_tool_call,
     ToolDefinition,
     ToolCall,
+    unregister_tool,
+)
+from hola.plugins import (
+    load_plugins,
+    PluginLoadResult,
 )
 from hola.types import (
     Role,

@@ -655,6 +655,14 @@ class ToolRegistry:
         self._tools[tool.name] = tool
         self._functions[tool.name] = func
 
+    def unregister_tool(self, name: str) -> bool:
+        """Remove a registered tool. Returns `True` if it was present."""
+        if name not in self._tools:
+            return False
+        del self._tools[name]
+        self._functions.pop(name, None)
+        return True
+
     def get_tool(self, name: str,) -> ToolDefinition | None:
         return self._tools.get(name)
 
@@ -780,6 +788,11 @@ def register_tool(
     ) -> None:
     """Register tool in global registry."""
     return _registry.register_tool(tool, func)
+
+
+def unregister_tool(name: str) -> bool:
+    """Remove a tool from the global registry."""
+    return _registry.unregister_tool(name)
 
 
 def get_tool(name: str) -> ToolDefinition | None:

@@ -4,6 +4,7 @@ from hola.cui.basic.chat import DEFAULT_HOST, DEFAULT_MODEL, run_chat
 from hola.cui.basic.commands import parse_mode
 from hola.permissions import PERM_HOOK_MODES, Permission
 from hola.session import list_sessions_with_names
+from hola.plugins import load_plugins
 from hola.tools import get_tool, list_tools
 from hola.tools.types import ToolDefinition
 import argparse
@@ -347,6 +348,7 @@ def main() -> None:
             for sid, name in sorted(pairs):
                 print(f"{sid} {name or ''}")
             return
+        load_plugins(portable=not args.global_config)
         host = args.host if args.host is not None else DEFAULT_HOST
         show_thinking = False if args.no_thinking else None
         tools = resolve_tools_arg(args.tools)

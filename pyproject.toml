@@ -24,6 +24,7 @@ dependencies = [
   "httpx == 0.27.1",
   "packify == 0.3.4",
   "sqloquent == 0.7.4",
+  "tomli == 2.5.0",
   "vicinus == 0.0.3",
 ]
 

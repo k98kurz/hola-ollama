@@ -9,6 +9,7 @@ from hola.tools.core import (
     list_tools,
     register_tool,
     tool,
+    unregister_tool,
 )
 from hola.tools.types import (
     ToolCall,
