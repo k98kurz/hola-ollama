@@ -7,6 +7,7 @@ from collections.abc import AsyncGenerator
 from logging import getLogger
 from typing import Awaitable, Callable
 from hola.client import BaseClient
+from hola.context import calculate_context_size
 from hola.errors import type_assert, value_assert
 from hola.helpers import render_tool_result
 from hola.logger import get_logger, log_method_calls
@@ -425,8 +426,23 @@ class ChatHarness:
             return
         self.history = self.session.get_history(self.phase)
         self.rollback_buffer.clear()
-        await self.console.write_stream("[context] history compacted\n")
+        await self.console.write_stream(
+            f"[context] history compacted: "
+            f"{self.compact_stats(self.history)}\n"
+        )
         await self.console.write_stream(result.content, done=True)
+
+    def compact_stats(self, history: list[Message]) -> str:
+        """Render stats for a compaction-complete notice: the number
+            of messages preserved in the tail after the compaction
+            summary and an estimate of the resulting context size.
+        """
+        tail = sum(1 for m in history if not m.is_compaction)
+        noun = "message" if tail == 1 else "messages"
+        return (
+            f"{tail} {noun} tail preserved, "
+            f"~{calculate_context_size(history)} tokens of context"
+        )
 
     async def submit(self, text: str) -> None:
         """Queue a user message for the worker. A new prompt

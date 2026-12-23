@@ -5,6 +5,7 @@ driven end-to-end by the fake inference server in scripts/.
 
 from contextlib import suppress
 from hola.client import BaseClient, ClientConfig
+from hola.context import calculate_context_size
 from hola.cui.basic import AGENT_PHASE, ChatHarness, Console
 from hola.cui.basic import ainput
 from hola.ollama.client import OllamaClient
@@ -232,6 +233,9 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
             m.content for m in recent
         ]
         assert [m.is_compaction for m in recent] == [True, False], recent
+        expected = calculate_context_size(recent)
+        assert "1 message tail preserved" in out, out
+        assert f"~{expected} tokens of context" in out, out
 
         ainput.stdout = io.StringIO()
         await harness.handle_slash_command("/compact")
@@ -250,6 +254,8 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
         await harness.handle_slash_command("/compact we work on xyz")
         out = ainput.stdout.getvalue()
         assert "History compacted:" in out, out
+        assert "tail preserved" in out, out
+        assert "tokens of context" in out, out
         assert self.session.get_history(AGENT_PHASE)[0].is_compaction
 
     async def test_compact_command_nothing_to_compact(self):
@@ -320,6 +326,7 @@ class TestHarnessAutocompact(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(harness.queue.join(), 15)
             out = ainput.stdout.getvalue()
             assert "[context] history compacted" in out, out
+            assert "2 messages tail preserved, ~" in out, out
             recent = self.session.get_history(AGENT_PHASE)
             # The oversized user message is split; its continuation
             # sits between the summary and the reply.
@@ -380,6 +387,8 @@ class TestHarnessAutocompact(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(harness.queue.join(), 15)
             out = ainput.stdout.getvalue()
             assert "[context] history compacted" in out, out
+            assert "tail preserved" in out, out
+            assert "tokens of context" in out, out
 
             recent = self.session.get_history(AGENT_PHASE)
             assert [m.is_compaction for m in recent] == [

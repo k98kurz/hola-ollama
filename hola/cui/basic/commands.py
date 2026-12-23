@@ -678,7 +678,10 @@ def register_slash_commands(harness: "ChatHarness") -> None:
             return
         harness.history = harness.session.get_history(harness.phase)
         harness.rollback_buffer.clear()
-        await harness.console.write_stream("History compacted:" + "\n")
+        await harness.console.write_stream(
+            "History compacted: "
+            + harness.compact_stats(harness.history) + "\n"
+        )
         await harness.console.write_stream(result.content + "\n")
 
     @harness.slash(
