@@ -14,7 +14,7 @@ Note: this project is still under development; it is not yet complete.
 - [ ] Vector db extension for RAG prompt generation
 - [ ] Context gates definable at each workflow step
 - [x] Persistent sessions
-- [ ] TOML-powered config system
+- [x] TOML-powered config system
 - [x] Phase-specific prompt generation && autocompaction
 - Tool system
   - [x] Tool calling for tool-enabled models

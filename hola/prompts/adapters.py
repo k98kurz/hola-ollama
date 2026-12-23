@@ -43,7 +43,7 @@ def tool_enabled_chat_adapter(
         phase_instructions: str,
         messages: list[Message],
         tools: list[ToolDefinition] | None = None,
-        model_name: str = 'granite4.1:8b',
+        model_name: str = 'granite4.1:3b',
         rag_cag: str | None = None,
         options: GenerationOptions | None = None,
     ) -> ChatRequest:
@@ -78,7 +78,7 @@ def xml_workaround_chat_adapter(
         phase_instructions: str,
         messages: list[Message],
         tools: list[ToolDefinition] | None = None,
-        model_name: str = 'granite4.1:8b',
+        model_name: str = 'granite4.1:3b',
         rag_cag: str | None = None,
         options: GenerationOptions | None = None,
     ) -> ChatRequest:
@@ -124,7 +124,7 @@ def generate_endpoint_adapter(
         phase_instructions: str,
         messages: list[Message],
         tools: list[ToolDefinition] | None = None,
-        model_name: str = 'granite4.1:8b',
+        model_name: str = 'granite4.1:3b',
         rag_cag: str | None = None,
         options: GenerationOptions | None = None,
     ) -> GenerateRequest:

@@ -39,7 +39,7 @@ class TestAdapters(unittest.TestCase):
             self.phase_instructions, [self.user_msg, self.tool_msg], [],
         )
         assert isinstance(result, ChatRequest), type(result)
-        assert result.model == 'granite4.1:8b', result.model
+        assert result.model == 'granite4.1:3b', result.model
         assert result.messages[0].role == Role.SYSTEM, result.messages[0].role
         assert self.phase_instructions in result.messages[0].content
         assert result.messages[1].role == Role.USER
@@ -119,7 +119,7 @@ class TestAdapters(unittest.TestCase):
             self.phase_instructions, [self.user_msg, self.tool_msg], [],
         )
         assert isinstance(result, ChatRequest), type(result)
-        assert result.model == 'granite4.1:8b', result.model
+        assert result.model == 'granite4.1:3b', result.model
         assert result.tools is None
         assert self.phase_instructions in result.messages[0].content
         assert result.messages[1].role == Role.USER
@@ -191,7 +191,7 @@ class TestAdapters(unittest.TestCase):
             self.phase_instructions, messages, [],
         )
         assert isinstance(result, GenerateRequest), type(result)
-        assert result.model == 'granite4.1:8b', result.model
+        assert result.model == 'granite4.1:3b', result.model
         assert self.phase_instructions in (result.system or '')
         assert '<|im_start|>user' in result.prompt
         assert '<|im_start|>assistant' in result.prompt
