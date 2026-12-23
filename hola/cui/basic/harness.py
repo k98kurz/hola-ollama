@@ -3,6 +3,7 @@ from .ainput import (
 )
 from .commands import CompactJob, register_slash_commands, write_default_model
 from .response_fsm import ResponseFSM, ResponseEvent, ResponseState
+from .workqueue import WorkQueue
 from collections.abc import AsyncGenerator
 from logging import getLogger
 from typing import Awaitable, Callable
@@ -63,7 +64,7 @@ class ChatHarness:
         self.console = console
         self.history: list[Message] = []
         self.rollback_buffer: list[RollbackEntry] = []
-        self.queue: asyncio.Queue[Message | CompactJob] = asyncio.Queue()
+        self.queue: WorkQueue[Message | CompactJob] = WorkQueue()
         self._worker_task: asyncio.Task | None = None
         self._bg_tasks: set[asyncio.Task] = set()
         self.session = session
@@ -506,7 +507,7 @@ class ChatHarness:
         """
         if self.history:
             await self.reprint()
-        self._worker_task = asyncio.create_task(self._worker())
+        self.spawn_worker()
 
         try:
             while True:
@@ -534,8 +535,7 @@ class ChatHarness:
             for task in self._bg_tasks:
                 task.cancel()
 
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._worker_task
+            await asyncio.gather(self._worker_task, return_exceptions=True)
 
             await asyncio.gather(*self._bg_tasks, return_exceptions=True)
             self._worker_task = None
@@ -554,6 +554,19 @@ class ChatHarness:
         else:
             await self.submit(block_text)
 
+    def spawn_worker(self) -> asyncio.Task:
+        task = asyncio.create_task(self._worker())
+        self._worker_task = task
+
+        def done(finished: asyncio.Task) -> None:
+            if not finished.cancelled():
+                error = finished.exception()
+                if error is not None:
+                    get_logger().error("Worker died: %s", error)
+
+        task.add_done_callback(done)
+        return task
+
     async def _worker(self) -> None:
         """Process queued items one at a time so that history stays
             strictly ordered, streaming assistant output.
@@ -566,6 +579,12 @@ class ChatHarness:
                     await self._run_compaction(item)
                 else:
                     await self._process_message(item)
+            except Exception as error:
+                get_logger().error("Worker item failed: %s", error)
+                with contextlib.suppress(Exception):
+                    await self.console.write_stream(
+                        f"{RED}[error] {error}{RESET}\n"
+                    )
             finally:
                 self._processing = False
                 self.queue.task_done()

@@ -410,6 +410,63 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
         )
         assert not any(m.is_compaction for m in other_full), other_full
 
+    async def test_steer_with_queued_prompt_processes_all_items(self):
+        harness = self.make_harness()
+        await harness.submit("alpha")
+        await harness.submit("beta")
+        await harness.handle_slash_command("/steer gamma")
+        worker = asyncio.create_task(harness._worker())
+        try:
+            await asyncio.wait_for(harness.queue.join(), 5)
+            await harness.submit("delta")
+            await asyncio.wait_for(harness.queue.join(), 5)
+            assert not worker.done(), worker.exception()
+        finally:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
+        users = [
+            m.content for m in self.session.get_history(AGENT_PHASE)
+            if m.role is Role.USER
+        ]
+        assert users == ["gamma", "alpha", "beta", "delta"], users
+
+    async def test_nvm_removed_prompt_does_not_stall_join(self):
+        harness = self.make_harness()
+        await harness.submit("alpha")
+        await harness.submit("beta")
+        await harness.handle_slash_command("/nvm 2")
+        worker = asyncio.create_task(harness._worker())
+        try:
+            await asyncio.wait_for(harness.queue.join(), 5)
+        finally:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
+        users = [
+            m.content for m in self.session.get_history(AGENT_PHASE)
+            if m.role is Role.USER
+        ]
+        assert users == ["alpha"], users
+
+    async def test_worker_survives_crashing_item(self):
+        harness = self.make_harness()
+        await harness.submit("alpha")
+        harness.queue.put_nowait(object())
+        worker = asyncio.create_task(harness._worker())
+        try:
+            await asyncio.wait_for(harness.queue.join(), 5)
+            assert not worker.done(), worker.exception()
+        finally:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
+        users = [
+            m.content for m in self.session.get_history(AGENT_PHASE)
+            if m.role is Role.USER
+        ]
+        assert users == ["alpha"], users
+
 
 class TestHarnessAutocompact(unittest.IsolatedAsyncioTestCase):
     """The autocompact trigger fires from turn and tool-call
@@ -649,14 +706,14 @@ class TestCompactQueueCommands(unittest.IsolatedAsyncioTestCase):
         harness = self.make_harness()
         out = await self.run_command(harness, "/compact some ctx")
         assert "compaction queued" in out, out
-        jobs = [j for j in harness.queue._queue if isinstance(j, CompactJob)]
+        jobs = [j for j in harness.queue if isinstance(j, CompactJob)]
         assert len(jobs) == 1, jobs
         assert jobs[0].request == "some ctx", jobs[0]
         assert jobs[0].session_id == self.session_id, jobs[0]
         assert jobs[0].phase == AGENT_PHASE, jobs[0]
         out = await self.run_command(harness, "/compact")
         assert "compaction already queued" in out, out
-        jobs = [j for j in harness.queue._queue if isinstance(j, CompactJob)]
+        jobs = [j for j in harness.queue if isinstance(j, CompactJob)]
         assert len(jobs) == 1, jobs
 
     async def test_queue_and_nvm_handle_jobs(self):

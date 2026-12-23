@@ -291,7 +291,7 @@ def register_slash_commands(harness: "ChatHarness") -> None:
             return
         if scope in ("all", "turn"):
             harness._worker_task.cancel()
-            harness._worker_task = asyncio.create_task(harness._worker())
+            harness.spawn_worker()
         if scope in ("all", "tool"):
             for task in harness._bg_tasks:
                 task.cancel()
@@ -684,7 +684,7 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         "/compact [context]"
     )
     async def compact(text: str):
-        if any(isinstance(j, CompactJob) for j in harness.queue._queue):
+        if any(isinstance(j, CompactJob) for j in harness.queue):
             await harness.console.write_stream(
                 "compaction already queued" + "\n"
             )
@@ -916,15 +916,13 @@ def register_slash_commands(harness: "ChatHarness") -> None:
                     Message(role=Role.USER, content=msg)
                 )
             else:
-                harness.queue._queue.appendleft(
-                    Message(role=Role.USER, content=msg)
-                )
+                harness.queue.put_front(Message(role=Role.USER, content=msg))
             await harness.console.write_stream(f"steered: {msg}" + "\n")
         harness._steer = True
 
     @harness.slash("queue", "show queued prompts")
     async def show_queue(_: str):
-        items = list(harness.queue._queue)
+        items = list(harness.queue)
         if not items:
             await harness.console.write_stream("queue is empty" + "\n")
             return
@@ -937,13 +935,12 @@ def register_slash_commands(harness: "ChatHarness") -> None:
     @harness.slash("nevermind", "remove a queued prompt and cancel steering")
     async def nvm(text: str):
         harness._steer = False
-        items = harness.queue._queue
-        if not items:
+        if harness.queue.empty():
             await harness.console.write_stream("queue is empty" + "\n")
             return
         parts = text.split()
         if len(parts) < 2:
-            removed = items.pop()
+            removed = harness.queue.remove_last()
             await harness.console.write_stream(
                 f"removed queued prompt: {queue_item_label(removed)}" + "\n"
             )
@@ -953,10 +950,10 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         except ValueError:
             await harness.console.write_stream("index must be a number" + "\n")
             return
-        if idx < 1 or idx > len(items):
+        if idx < 1 or idx > len(harness.queue):
             await harness.console.write_stream("invalid index" + "\n")
             return
-        del items[idx - 1]
+        harness.queue.remove_at(idx - 1)
         await harness.console.write_stream(
             f"removed queued prompt {idx}" + "\n"
         )
