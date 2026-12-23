@@ -1,8 +1,11 @@
 from pathlib import Path
 from importlib.resources import files
+from hola.cui.basic import AGENT_PHASE
 from hola.cui.basic.chat import DEFAULT_HOST, DEFAULT_MODEL, run_chat
 from hola.cui.basic.commands import parse_mode
+from hola.config import load_config, resolve_api_key
 from hola.permissions import PERM_HOOK_MODES, Permission
+from hola.prompts.generators import GENERATOR_KEYS
 from hola.session import list_sessions_with_names
 from hola.plugins import load_plugins
 from hola.tools import get_tool, list_tools
@@ -277,9 +280,35 @@ def main() -> None:
         default=None,
     )
     chat_parser.add_argument(
+        '--compaction-ratio',
+        type=float,
+        metavar='RATIO',
+        help=(
+            "Compaction target as a fraction of max context; written "
+            "to the session config, new or existing."
+        ),
+        default=None,
+    )
+    chat_parser.add_argument(
+        '--compaction-target',
+        type=int,
+        metavar='TOKENS',
+        help=(
+            "Absolute compaction target tokens, overriding the "
+            "ratio; written to the session config, new or existing."
+        ),
+        default=None,
+    )
+    chat_parser.add_argument(
         '--list-sessions',
         action='store_true',
         help='Just list out sessions',
+    )
+    chat_parser.add_argument(
+        '--conf',
+        metavar='PATH',
+        help='Path to a TOML configuration file',
+        default=None,
     )
 
     # Add subcommands
@@ -342,39 +371,80 @@ def main() -> None:
     elif args.command == 'codex':
         codex_skill_command()
     elif args.command == 'chat':
+        config = None
+        api_key = args.api_key
+        if args.conf:
+            try:
+                config = load_config(args.conf, GENERATOR_KEYS)
+                api_key = resolve_api_key(config.client, api_key)
+            except (OSError, ValueError, TypeError) as e:
+                print(f"Error: {e}")
+                return
+        global_config = args.global_config or bool(
+            config is not None and config.session.global_config
+        )
         if args.list_sessions:
-            portable = not args.global_config
-            pairs = list_sessions_with_names(portable)
+            pairs = list_sessions_with_names(not global_config)
             for sid, name in sorted(pairs):
                 print(f"{sid} {name or ''}")
             return
-        load_plugins(portable=not args.global_config)
-        host = args.host if args.host is not None else DEFAULT_HOST
+        load_plugins(portable=not global_config)
         show_thinking = False if args.no_thinking else None
-        tools = resolve_tools_arg(args.tools)
-        if args.tools is not None and tools is None:
+        tools_arg = args.tools
+        if tools_arg is None and config is not None:
+            agent = config.phases.get(AGENT_PHASE)
+            if agent is not None and agent.tools:
+                tools_arg = (
+                    '*' if agent.tools == ['*'] else ','.join(agent.tools)
+                )
+        tools = resolve_tools_arg(tools_arg)
+        if tools_arg is not None and tools is None:
             return
-        permissions = resolve_perms_arg(args.perm)
-        if args.perm is not None and permissions is None:
+        permissions = []
+        if config is not None:
+            for entry in config.permissions:
+                mode_val = parse_mode(entry.mode)
+                if mode_val is None:
+                    print(
+                        f"Error: invalid permission mode '{entry.mode}' "
+                        f"for '{entry.path}'"
+                    )
+                    return
+                permissions.append((entry.path, Permission(mode_val)))
+        cli_perms = resolve_perms_arg(args.perm)
+        if args.perm is not None and cli_perms is None:
             return
+        if cli_perms:
+            permissions.extend(cli_perms)
         if args.max_context is not None and args.max_context <= 0:
             print("Error: --max-context must be a positive number")
+            return
+        if  (   args.compaction_ratio is not None
+                and not 0 < args.compaction_ratio <= 1
+            ):
+            print("Error: --compaction-ratio must be in (0, 1]")
+            return
+        if args.compaction_target is not None and args.compaction_target <= 0:
+            print("Error: --compaction-target must be a positive number")
             return
         if args.effort is not None and not args.effort.strip():
             args.effort = None
         try:
             asyncio.run(
                 run_chat(
-                    host, args.model, args.system, args.api_key,
+                    args.host, args.model, args.system, api_key,
                     show_thinking, tools,
                     use_ollama=args.ollama, use_xml=args.xml,
-                    global_config=args.global_config,
+                    global_config=global_config,
                     log_level=args.log_level,
                     session_id=args.session,
-                    permissions=permissions,
+                    permissions=permissions or None,
                     max_context=args.max_context,
+                    compaction_ratio=args.compaction_ratio,
+                    compaction_target=args.compaction_target,
                     effort=args.effort,
                     perm_hook=args.perm_hook,
+                    config=config,
                 )
             )
         except KeyboardInterrupt:

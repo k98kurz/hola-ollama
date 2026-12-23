@@ -424,6 +424,25 @@ def _serialize_recent_user_messages(
     return format_user_messages(contents)
 
 
+def apply_prompt_overrides(session: SessionProtocol, kwargs: dict) -> None:
+    """Merge the stored COMPACTION prompt overrides into `kwargs`
+        with setdefault semantics: values already in `kwargs` win.
+    """
+    overrides = session.config.get('prompt_overrides', {})
+    if not isinstance(overrides, dict):
+        return
+    entry = overrides.get('COMPACTION', {})
+    if not isinstance(entry, dict):
+        return
+    override = entry.get('', {})
+    if not isinstance(override, dict):
+        return
+    if override.get('template'):
+        kwargs.setdefault('compaction_prompt_template', override['template'])
+    if override.get('addendum'):
+        kwargs.setdefault('compaction_prompt_addendum', override['addendum'])
+
+
 async def autocompact(
         session: SessionProtocol, client: LLMClient, phase: str, *,
         debug: bool = False, force: bool = False,
@@ -445,6 +464,7 @@ async def autocompact(
     if not force and not check_context_threshold(session, phase):
         return None, None
 
+    apply_prompt_overrides(session, kwargs)
     if not kwargs.get('request'):
         request = _serialize_recent_user_messages(session, phase)
         if request:

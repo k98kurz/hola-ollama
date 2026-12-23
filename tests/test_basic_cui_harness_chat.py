@@ -237,6 +237,35 @@ class TestRunChatSessions(unittest.IsolatedAsyncioTestCase):
             await self.call_chat(max_context=-1)
         assert "positive" in str(e.exception), str(e.exception)
 
+    async def test_compaction_ratio_written_to_new_session(self):
+        await self.call_chat(compaction_ratio=0.25)
+        sessions = list_sessions(True)
+        assert len(sessions) == 1, sessions
+        config = Session(sessions[0], portable=True).config
+        assert config.get('context_compaction_ratio') == 0.25, config
+
+    async def test_compaction_target_merged_into_existing_session(self):
+        Session("chat_test_comptgt", portable=True).config = {
+            'context_compaction_target': {'AGENT': 100, 'OTHER': 55},
+        }
+        await self.call_chat(
+            session_id="chat_test_comptgt", compaction_target=32768
+        )
+        config = Session("chat_test_comptgt", portable=True).config
+        assert config.get('context_compaction_target') == {
+            'AGENT': 32768, 'OTHER': 55,
+        }, config
+
+    async def test_compaction_ratio_must_be_positive(self):
+        with self.assertRaises(ValueError) as e:
+            await self.call_chat(compaction_ratio=-0.5)
+        assert "positive" in str(e.exception), str(e.exception)
+
+    async def test_compaction_target_must_be_positive(self):
+        with self.assertRaises(ValueError) as e:
+            await self.call_chat(compaction_target=0)
+        assert "positive" in str(e.exception), str(e.exception)
+
 
 class TestHarnessConfigPersistence(unittest.IsolatedAsyncioTestCase):
     """Harness toggles persist in `harness[phase]` session config

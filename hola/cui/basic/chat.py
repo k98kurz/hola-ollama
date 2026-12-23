@@ -10,6 +10,7 @@ from .commands import (
     confirm_create_session, resolve_target, write_default_model
 )
 from hola.client import BaseClient, ClientConfig
+from hola.config import AppConfig, apply_to_session, resolve_api_key
 from hola.errors import value_assert
 from hola.logger import get_logger, set_log_level
 from hola.ollama import OllamaClient
@@ -24,8 +25,9 @@ DEFAULT_PROMPT = f"{CYAN}you>{RESET} "
 
 
 async def run_chat(
-        host: str, model: str | None = None, system: str | None = None,
-        api_key: str | None = None, show_thinking: bool | None = None,
+        host: str | None = None, model: str | None = None,
+        system: str | None = None, api_key: str | None = None,
+        show_thinking: bool | None = None,
         tools: list[ToolDefinition] | None = None,
         use_ollama: bool = False, use_xml: bool = False,
         global_config: bool = False, log_level: str | None = None,
@@ -33,6 +35,9 @@ async def run_chat(
         permissions: list[tuple[str, Permission]] | None = None,
         max_context: int | None = None, *,
         effort: str | None = None, perm_hook: str | None = None,
+        compaction_ratio: float | None = None,
+        compaction_target: int | None = None,
+        config: AppConfig | None = None,
     ) -> None:
     """Run the chat harness until input ends. A new session is
         created when `session_id` is `None`. `model` selects the
@@ -45,7 +50,11 @@ async def run_chat(
         on resume; when omitted the stored prompt is kept.
         `max_context`, when given, is written into the session's
         context configuration, including when resuming an existing
-        session. `effort`, when given, is written into the
+        session. `compaction_ratio` and `compaction_target`, when
+        given, are written into the session's compaction
+        configuration the same way; `compaction_target` overrides
+        `compaction_ratio` for the agent phase. `effort`, when
+        given, is written into the
         session's `harness` configuration, including when resuming
         an existing session; when omitted the stored effort is
         kept. `perm_hook`, when given, is written into the
@@ -60,6 +69,14 @@ async def run_chat(
         f"max_context must be positive, got {max_context}",
     )
     value_assert(
+        compaction_ratio is None or 0 < compaction_ratio <= 1,
+        f"compaction_ratio must be positive and <= 1, got {compaction_ratio}",
+    )
+    value_assert(
+        compaction_target is None or compaction_target > 0,
+        f"compaction_target must be positive, got {compaction_target}",
+    )
+    value_assert(
         effort is None or effort.strip() != "",
         f"effort must be non-empty when given, got {effort!r}",
     )
@@ -67,6 +84,18 @@ async def run_chat(
         perm_hook is None or perm_hook in PERM_HOOK_MODES,
         f"perm_hook must be one of {PERM_HOOK_MODES}, got {perm_hook!r}",
     )
+    if config is not None:
+        host = host or config.client.host
+        api_key = resolve_api_key(config.client, api_key)
+        use_ollama = use_ollama or bool(config.client.ollama)
+        if not global_config and config.session.global_config:
+            global_config = True
+        if log_level is None:
+            log_level = config.session.log_level
+        agent = config.phases.get(AGENT_PHASE)
+        if agent is not None and agent.use_xml:
+            use_xml = True
+    host = host or DEFAULT_HOST
     portable = not global_config
     get_logger(portable=portable)
     if log_level:
@@ -83,16 +112,28 @@ async def run_chat(
             print(f"Session '{session_id}' not found; aborting.")
             return
         session = Session(session_id, portable)
+    if config is not None:
+        apply_to_session(session, config)
     effective = write_default_model(
         session, model if model is not None else DEFAULT_MODEL,
         overwrite=model is not None,
     )
     if max_context_config is not None:
-        config = session.config
-        config['max_context'] = {
-            **config.get('max_context', {}), **max_context_config,
+        session_config = session.config
+        session_config['max_context'] = {
+            **session_config.get('max_context', {}), **max_context_config,
         }
-        session.config = config
+        session.config = session_config
+    if compaction_ratio is not None or compaction_target is not None:
+        session_config = session.config
+        if compaction_ratio is not None:
+            session_config['context_compaction_ratio'] = compaction_ratio
+        if compaction_target is not None:
+            session_config['context_compaction_target'] = {
+                **session_config.get('context_compaction_target', {}),
+                AGENT_PHASE: compaction_target,
+            }
+        session.config = session_config
     print(f"session: {session.session_id}")
     if permissions:
         for path, permission in permissions:
@@ -100,13 +141,28 @@ async def run_chat(
             session.set_permission(str(target), permission)
             print(f"granted {permission.value} on {target}")
 
-    config = ClientConfig(
-        base_url=host, timeout=300.0, api_key=api_key,
+    client_kwargs = {'base_url': host, 'timeout': 300.0, 'api_key': api_key}
+    if config is not None:
+        if config.client.timeout is not None:
+            client_kwargs['timeout'] = config.client.timeout
+        if config.client.max_retries is not None:
+            client_kwargs['max_retries'] = config.client.max_retries
+        if config.client.retry_delay is not None:
+            client_kwargs['retry_delay'] = config.client.retry_delay
+    client_config = ClientConfig(**client_kwargs)
+    client = (
+        OllamaClient(host, 120.0, client_config) if use_ollama
+        else BaseClient(client_config)
     )
-    client = OllamaClient(host, 120.0, config) if use_ollama else BaseClient(config)
     console = Console(DEFAULT_PROMPT)
+    max_tool_calls = 999
+    if config is not None:
+        agent = config.phases.get(AGENT_PHASE)
+        if agent is not None and agent.max_tool_calls is not None:
+            max_tool_calls = agent.max_tool_calls
     harness = ChatHarness(
-        client, effective, console, system, show_thinking, max_tool_calls=999,
+        client, effective, console, system, show_thinking,
+        max_tool_calls=max_tool_calls,
         tools=tools, session=session,
         use_xml=use_xml, effort=effort, perm_hook=perm_hook,
     )

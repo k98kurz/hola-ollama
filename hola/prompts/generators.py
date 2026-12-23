@@ -333,3 +333,10 @@ def generate_done_prompt(**kwargs) -> str:
     if addendum:
         template += f'\n\n{addendum}'
     return interpolate_template(template, **kwargs)
+
+
+GENERATOR_KEYS = frozenset(
+    (phase, subphase)
+    for phase, generators in _registry.items()
+    for subphase in generators
+)
