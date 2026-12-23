@@ -8,12 +8,14 @@ from hola.client import BaseClient, ClientConfig
 from hola.context import calculate_context_size
 from hola.cui.basic import AGENT_PHASE, ChatHarness, Console
 from hola.cui.basic import ainput
+from hola.cui.basic.commands import CompactJob
 from hola.ollama.client import OllamaClient
 from hola.session.compaction import (
     CONTINUED_MESSAGE_HEADER, _serialize_recent_user_messages,
     truncate_compaction_context,
 )
 from hola.session import Session
+from hola.session.exceptions import SessionNotFoundError
 from hola.session.storage import initialize
 from hola.tools import get_tool, tool
 from hola.types import Message, Role
@@ -98,6 +100,21 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
             for prompt in prompts:
                 await harness.submit(prompt)
                 await asyncio.wait_for(harness.queue.join(), timeout)
+        finally:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
+
+    async def run_command_with_worker(self, harness, command, timeout=15):
+        """Run a slash command against a live worker, returning the
+            captured console output after the queue drains.
+        """
+        worker = asyncio.create_task(harness._worker())
+        try:
+            ainput.stdout = io.StringIO()
+            await harness.handle_slash_command(command)
+            await asyncio.wait_for(harness.queue.join(), timeout)
+            return ainput.stdout.getvalue()
         finally:
             worker.cancel()
             with suppress(asyncio.CancelledError):
@@ -211,9 +228,7 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
         harness = self.make_harness()
         await self.run_turns(harness, ["hello"])
 
-        ainput.stdout = io.StringIO()
-        await harness.handle_slash_command("/compact")
-        out = ainput.stdout.getvalue()
+        out = await self.run_command_with_worker(harness, "/compact")
         assert "History compacted:" in out, out
         assert "content" in out, out
 
@@ -237,9 +252,7 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
         assert "1 message tail preserved" in out, out
         assert f"~{expected} tokens of context" in out, out
 
-        ainput.stdout = io.StringIO()
-        await harness.handle_slash_command("/compact")
-        out = ainput.stdout.getvalue()
+        out = await self.run_command_with_worker(harness, "/compact")
         assert "nothing to compact" in out, out
 
     async def test_compact_command_with_context(self):
@@ -250,9 +263,9 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
         harness = self.make_harness()
         await self.run_turns(harness, ["hello"])
 
-        ainput.stdout = io.StringIO()
-        await harness.handle_slash_command("/compact we work on xyz")
-        out = ainput.stdout.getvalue()
+        out = await self.run_command_with_worker(
+            harness, "/compact we work on xyz"
+        )
         assert "History compacted:" in out, out
         assert "tail preserved" in out, out
         assert "tokens of context" in out, out
@@ -266,12 +279,136 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
         harness = self.make_harness()
         await self.run_turns(harness, ["hello"])
 
-        ainput.stdout = io.StringIO()
-        await harness.handle_slash_command("/compact")
-        out = ainput.stdout.getvalue()
+        out = await self.run_command_with_worker(harness, "/compact")
         assert "nothing to compact" in out, out
         history = self.session.get_history(AGENT_PHASE)
         assert [m.is_compaction for m in history] == [False, False], history
+
+    async def test_compact_ordering_runs_after_queued_prompt(self):
+        """A compaction job queued behind a prompt runs after the
+            turn appends its messages, not before.
+        """
+        self.session.config = {
+            'models': {'DEFAULT': TEST_MODEL},
+            'context_compaction_target': {AGENT_PHASE: 16},
+        }
+        harness = self.make_harness()
+        worker = asyncio.create_task(harness._worker())
+        try:
+            ainput.stdout = io.StringIO()
+            await harness.submit("hello")
+            await harness.handle_slash_command("/compact")
+            await asyncio.wait_for(harness.queue.join(), 15)
+            out = ainput.stdout.getvalue()
+        finally:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
+        assert "History compacted:" in out, out
+        full = self.session.get_history(
+            AGENT_PHASE, only_since_last_compaction=False
+        )
+        compactions = [m for m in full if m.is_compaction]
+        assert len(compactions) == 1, full
+        assert compactions[0].sequence > full[1].sequence, full
+
+    async def test_compact_queues_while_busy(self):
+        """/compact enqueues instead of refusing while the worker
+            is mid-turn, and the job runs once the turn ends.
+        """
+        self.session.config = {
+            'models': {'DEFAULT': TEST_MODEL},
+            'context_compaction_target': {AGENT_PHASE: 16},
+        }
+        harness = self.make_harness(system=SLOW_CONTROL)
+        worker = asyncio.create_task(harness._worker())
+        try:
+            await harness.submit("hello")
+            for _ in range(300):
+                if harness._processing:
+                    break
+                await asyncio.sleep(0.01)
+            assert harness._processing
+            ainput.stdout = io.StringIO()
+            await harness.handle_slash_command("/compact")
+            out = ainput.stdout.getvalue()
+            assert "compaction queued" in out, out
+            assert BUSY_REFUSAL not in out, out
+            await asyncio.wait_for(harness.queue.join(), 30)
+            out = ainput.stdout.getvalue()
+            assert "History compacted:" in out, out
+        finally:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
+
+    async def test_compact_cancellation_leaves_history_intact(self):
+        """Cancelling the worker mid-compaction discards the job
+            without writing any compaction rows; a replacement
+            worker keeps serving the queue.
+        """
+        self.session.config = {
+            'models': {'DEFAULT': TEST_MODEL},
+            'context_compaction_target': {AGENT_PHASE: 16},
+        }
+        harness = self.make_harness()
+        for i in range(4):
+            self.session.add_message(
+                TEST_MODEL, AGENT_PHASE,
+                Message(role=Role.USER, content=f"seed {i} " + "x" * 200),
+            )
+        harness.history.extend(self.session.get_history(AGENT_PHASE))
+        harness._worker_task = asyncio.create_task(harness._worker())
+        ainput.stdout = io.StringIO()
+        await harness.handle_slash_command("/compact")
+        for _ in range(300):
+            if harness._processing:
+                break
+            await asyncio.sleep(0.01)
+        assert harness._processing
+        old = harness._worker_task
+        await harness.handle_slash_command("/cancel turn")
+        with suppress(asyncio.CancelledError):
+            await old
+        full = self.session.get_history(
+            AGENT_PHASE, only_since_last_compaction=False
+        )
+        assert not any(m.is_compaction for m in full), full
+        await harness.submit("hello")
+        await asyncio.wait_for(harness.queue.join(), 15)
+        history = self.session.get_history(AGENT_PHASE)
+        assert any(m.content == "hello" for m in history), history
+        assert not any(m.is_compaction for m in history), history
+        harness._worker_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await harness._worker_task
+
+    async def test_compact_stale_session_skipped(self):
+        """A job whose session changed before pickup is skipped
+            instead of compacting the new session.
+        """
+        harness = self.make_harness()
+        ainput.stdout = io.StringIO()
+        await harness.handle_slash_command("/compact")
+        other = Session(f"stale_{time.time_ns()}", portable=True)
+        await harness.rebind_session(other)
+        worker = asyncio.create_task(harness._worker())
+        try:
+            await asyncio.wait_for(harness.queue.join(), 15)
+            out = ainput.stdout.getvalue()
+        finally:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
+        assert "compaction skipped" in out, out
+        full = self.session.get_history(
+            AGENT_PHASE, only_since_last_compaction=False
+        )
+        assert not any(m.is_compaction for m in full), full
+        other_full = other.get_history(
+            AGENT_PHASE, only_since_last_compaction=False
+        )
+        assert not any(m.is_compaction for m in other_full), other_full
 
 
 class TestHarnessAutocompact(unittest.IsolatedAsyncioTestCase):
@@ -469,6 +606,76 @@ class TestCompactionContext(unittest.TestCase):
         assert _serialize_recent_user_messages(
             self.session, AGENT_PHASE
         ) is None
+
+
+class TestCompactQueueCommands(unittest.IsolatedAsyncioTestCase):
+    """Queue-side `/compact` behavior with no worker running: job
+        fields are captured at enqueue time, duplicate jobs are
+        refused, and `/queue` and `/nvm` handle pending jobs.
+    """
+    def setUp(self):
+        initialize(True)
+        self.session_id = f"test_cqueue_{time.time_ns()}"
+        self.session = Session(self.session_id, portable=True)
+        dead_config = ClientConfig(base_url=DEAD_URL, retry_delay=0.0)
+        self.client = OllamaClient(config=dead_config)
+        self._real_stdout = ainput.stdout
+        ainput.stdout = io.StringIO()
+
+    async def asyncTearDown(self):
+        ainput.stdout = self._real_stdout
+        await self.client.close()
+        with suppress(SessionNotFoundError):
+            self.session.delete()
+        hola_dir = Path.cwd() / ".hola"
+        if hola_dir.exists():
+            shutil.rmtree(hola_dir)
+
+    def make_harness(self):
+        console = Console("you> ")
+        return ChatHarness(
+            self.client, TEST_MODEL, console,
+            system=NO_TOOLS_CONTROL, show_thinking=False,
+            tools=[], session=self.session,
+        )
+
+    async def run_command(self, harness, text):
+        """Run a slash command, returning captured console output."""
+        ainput.stdout = io.StringIO()
+        await harness.handle_slash_command(text)
+        return ainput.stdout.getvalue()
+
+    async def test_dedupe_and_captured_fields(self):
+        harness = self.make_harness()
+        out = await self.run_command(harness, "/compact some ctx")
+        assert "compaction queued" in out, out
+        jobs = [j for j in harness.queue._queue if isinstance(j, CompactJob)]
+        assert len(jobs) == 1, jobs
+        assert jobs[0].request == "some ctx", jobs[0]
+        assert jobs[0].session_id == self.session_id, jobs[0]
+        assert jobs[0].phase == AGENT_PHASE, jobs[0]
+        out = await self.run_command(harness, "/compact")
+        assert "compaction already queued" in out, out
+        jobs = [j for j in harness.queue._queue if isinstance(j, CompactJob)]
+        assert len(jobs) == 1, jobs
+
+    async def test_queue_and_nvm_handle_jobs(self):
+        harness = self.make_harness()
+        await harness.submit("hello")
+        await self.run_command(harness, "/compact")
+        out = await self.run_command(harness, "/queue")
+        assert "1: hello" in out, out
+        assert "2: compact" in out, out
+        out = await self.run_command(harness, "/nvm 2")
+        assert "removed queued prompt 2" in out, out
+        out = await self.run_command(harness, "/queue")
+        assert "1: hello" in out, out
+        assert "compact" not in out, out
+        out = await self.run_command(harness, "/nvm")
+        assert "removed queued prompt: hello" in out, out
+        assert harness.queue.empty()
+        out = await self.run_command(harness, "/compact")
+        assert "compaction queued" in out, out
 
 
 if __name__ == "__main__":

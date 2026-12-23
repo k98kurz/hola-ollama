@@ -1,7 +1,7 @@
 from .ainput import (
     BlockRequest, Console, RED, MAGENTA, BLUE, GREEN, CYAN, RESET, YELLOW
 )
-from .commands import register_slash_commands, write_default_model
+from .commands import CompactJob, register_slash_commands, write_default_model
 from .response_fsm import ResponseFSM, ResponseEvent, ResponseState
 from collections.abc import AsyncGenerator
 from logging import getLogger
@@ -64,7 +64,7 @@ class ChatHarness:
         self.console = console
         self.history: list[Message] = []
         self.rollback_buffer: list[RollbackEntry] = []
-        self.queue: asyncio.Queue[Message] = asyncio.Queue()
+        self.queue: asyncio.Queue[Message | CompactJob] = asyncio.Queue()
         self._worker_task: asyncio.Task | None = None
         self._bg_tasks: set[asyncio.Task] = set()
         self.session = session
@@ -444,6 +444,38 @@ class ChatHarness:
             f"~{calculate_context_size(history)} tokens of context"
         )
 
+    async def _run_compaction(self, job: CompactJob) -> None:
+        """Run a queued manual compaction for `job`, skipping it
+            when the session or phase changed since it was queued.
+        """
+        if  (   job.session_id != self.session.session_id
+                or job.phase != self.phase
+            ):
+            await self.console.write_stream(
+                "compaction skipped; session changed" + "\n"
+            )
+            return
+        await self.console.write_stream("Compacting..." + "\n")
+        kwargs = {'request': job.request} if job.request else {}
+        result, error = await autocompact(
+            self.session, self.client, self.phase,
+            force=True, **kwargs
+        )
+        if error is not None:
+            await self.console.write_stream(
+                f"compaction error: {error}" + "\n"
+            )
+        if result is None:
+            await self.console.write_stream("nothing to compact" + "\n")
+            return
+        self.history = self.session.get_history(self.phase)
+        self.rollback_buffer.clear()
+        await self.console.write_stream(
+            "History compacted: "
+            + self.compact_stats(self.history) + "\n"
+        )
+        await self.console.write_stream(result.content + "\n")
+
     async def submit(self, text: str) -> None:
         """Queue a user message for the worker. A new prompt
             invalidates any pending rollback buffer.
@@ -524,14 +556,17 @@ class ChatHarness:
             await self.submit(block_text)
 
     async def _worker(self) -> None:
-        """Process queued messages one at a time so that history stays
+        """Process queued items one at a time so that history stays
             strictly ordered, streaming assistant output.
         """
         while True:
-            message = await self.queue.get()
+            item = await self.queue.get()
             self._processing = True
             try:
-                await self._process_message(message)
+                if isinstance(item, CompactJob):
+                    await self._run_compaction(item)
+                else:
+                    await self._process_message(item)
             finally:
                 self._processing = False
                 self.queue.task_done()

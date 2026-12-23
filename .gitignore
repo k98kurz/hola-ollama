@@ -10,6 +10,7 @@ temp/
 **.env
 **.sw?
 tickets/
+tckt.sh
 **plan**.md
 todo.md
 **.db

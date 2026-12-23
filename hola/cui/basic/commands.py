@@ -3,15 +3,17 @@ Built-in slash command definitions for the basic chat harness,
 plus the small parsing helpers they rely on.
 """
 
+from dataclasses import dataclass
 from logging import getLevelName
 from pathlib import Path
 from typing import TYPE_CHECKING
 from hola.context import calculate_context_size
+from hola.errors import validated_dataclass
 from hola.helpers import render_tool_result
 from hola.logger import get_log_level, set_log_level
 from hola.permissions import PERM_HOOK_MODES, Permission
 from hola.session import (
-    DEFAULT_MAX_CONTEXT, Session, autocompact, check_context_threshold,
+    DEFAULT_MAX_CONTEXT, Session, check_context_threshold,
     create_session, delete_session, get_target, get_threshold,
     list_sessions_with_names, session_exists
 )
@@ -26,6 +28,25 @@ import json
 
 if TYPE_CHECKING:
     from .harness import ChatHarness
+
+
+@validated_dataclass
+class CompactJob:
+    """A manual compaction request queued for the worker. `request`
+        is the optional compaction context argument; `session_id`
+        and `phase` are captured at enqueue time so the worker can
+        skip a stale job after a session switch.
+    """
+    request: str | None
+    session_id: str
+    phase: str
+
+
+def queue_item_label(item: Message | CompactJob) -> str:
+    """Render a queue item for `/queue` and `/nvm` output."""
+    if isinstance(item, CompactJob):
+        return f"compact {item.request}" if item.request else "compact"
+    return item.content
 
 
 async def confirm_create_session(session_id: str) -> bool:
@@ -659,30 +680,21 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         await harness.console.write_stream("Session history cleared" + "\n")
 
     @harness.slash(
-        "compact", "compact history into a summary: /compact [context]"
+        "compact", "queue a compaction of history into a summary: "
+        "/compact [context]"
     )
     async def compact(text: str):
-        if await refuse_if_busy(harness):
+        if any(isinstance(j, CompactJob) for j in harness.queue._queue):
+            await harness.console.write_stream(
+                "compaction already queued" + "\n"
+            )
             return
-        await harness.console.write_stream("Compacting..." + "\n")
         args = text[8:].strip()
-        kwargs = {'request': args} if args else {}
-        result, error = await autocompact(
-            harness.session, harness.client, harness.phase,
-            force=True, **kwargs
-        )
-        if error is not None:
-            await harness.console.write_stream(f"compaction error: {error}" + "\n")
-        if result is None:
-            await harness.console.write_stream("nothing to compact" + "\n")
-            return
-        harness.history = harness.session.get_history(harness.phase)
-        harness.rollback_buffer.clear()
-        await harness.console.write_stream(
-            "History compacted: "
-            + harness.compact_stats(harness.history) + "\n"
-        )
-        await harness.console.write_stream(result.content + "\n")
+        harness.queue.put_nowait(CompactJob(
+            request=args or None, session_id=harness.session.session_id,
+            phase=harness.phase,
+        ))
+        await harness.console.write_stream("compaction queued" + "\n")
 
     @harness.slash(
         "config", "show or set session config: /config "
@@ -917,7 +929,9 @@ def register_slash_commands(harness: "ChatHarness") -> None:
             await harness.console.write_stream("queue is empty" + "\n")
             return
         for i, msg in enumerate(items, 1):
-            await harness.console.write_stream(f"{i}: {msg.content}" + "\n")
+            await harness.console.write_stream(
+                f"{i}: {queue_item_label(msg)}" + "\n"
+            )
 
     @harness.slash("nvm", "remove a queued prompt and cancel steering")
     @harness.slash("nevermind", "remove a queued prompt and cancel steering")
@@ -931,7 +945,7 @@ def register_slash_commands(harness: "ChatHarness") -> None:
         if len(parts) < 2:
             removed = items.pop()
             await harness.console.write_stream(
-                f"removed queued prompt: {removed.content}" + "\n"
+                f"removed queued prompt: {queue_item_label(removed)}" + "\n"
             )
             return
         try:
