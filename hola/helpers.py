@@ -13,8 +13,15 @@ BUNDLED_BODY_PARAMS = {
     "append": ("content",),
     "python": ("code",),
     "edit": ("old_string", "new_string"),
+    "memorize": ("value",),
+    "grep": ("data",),
+    "add_task": ("description", "notes"),
+    "complete_task": ("result",),
+    "reject_task": ("reason",),
+    "reject": ("reason",),
 }
 EDIT_BODY_PREFIXES = {"old_string": "< ", "new_string": "> "}
+BODY_LABELS = {"description": "description", "notes": "notes"}
 
 
 def extract_words(description: str) -> list[str]:
@@ -86,9 +93,17 @@ def render_tool_call(tool_call: ToolCall) -> str:
     tag = f"<call {' '.join(attrs)}>"
     body = []
     for param in body_params:
-        text = attr_text(arguments.get(param, ""))
+        value = arguments.get(param)
+        if value is None:
+            continue
+        lines = attr_text(value).splitlines()
+        if not lines:
+            continue
+        label = BODY_LABELS.get(param)
+        if label:
+            body.append(f"{label}:")
         prefix = EDIT_BODY_PREFIXES.get(param, "")
-        body += [f"{prefix}{line}" for line in text.splitlines()]
+        body += [f"{prefix}{line}" for line in lines]
     if not body:
         return f"{tag}</call>"
     return f"{tag}\n" + "\n".join(body) + "\n</call>"

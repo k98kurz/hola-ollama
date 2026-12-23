@@ -70,13 +70,66 @@ class TestRenderToolCall(unittest.TestCase):
         call = self.make_call("grep", {"pattern": 'a"b&c<d>', "data": ["x"]})
         assert render_tool_call(call) == (
             '<call name="grep" pattern="a&quot;b&amp;c&lt;d&gt;" '
-            'data="[&quot;x&quot;]" id="call_abc"></call>'
+            'id="call_abc">\n["x"]\n</call>'
         ), render_tool_call(call)
 
     def test_multiline_attribute_value_stays_on_one_line(self):
+        call = self.make_call("websearch", {"query": "l1\nl2"})
+        assert render_tool_call(call) == (
+            '<call name="websearch" query="l1\\nl2" id="call_abc"></call>'
+        ), render_tool_call(call)
+
+    def test_memorize_string_value_renders_body(self):
         call = self.make_call("memorize", {"key": "k", "value": "l1\nl2"})
         assert render_tool_call(call) == (
-            '<call name="memorize" key="k" value="l1\\nl2" '
+            '<call name="memorize" key="k" id="call_abc">\nl1\nl2\n</call>'
+        ), render_tool_call(call)
+
+    def test_memorize_non_string_value_renders_json_body(self):
+        call = self.make_call("memorize", {"key": "k", "value": {"a": 1}})
+        assert render_tool_call(call) == (
+            '<call name="memorize" key="k" id="call_abc">\n{"a": 1}\n</call>'
+        ), render_tool_call(call)
+
+    def test_grep_renders_data_body_and_keeps_pattern_attr(self):
+        call = self.make_call("grep", {"pattern": "p", "data": ["a", "b"]})
+        assert render_tool_call(call) == (
+            '<call name="grep" pattern="p" id="call_abc">\n["a", "b"]\n</call>'
+        ), render_tool_call(call)
+
+    def test_grep_without_data_has_empty_body(self):
+        call = self.make_call("grep", {"pattern": "p"})
+        assert render_tool_call(call) == (
+            '<call name="grep" pattern="p" id="call_abc"></call>'
+        ), render_tool_call(call)
+
+    def test_add_task_renders_labeled_bodies(self):
+        call = self.make_call("add_task", {"phase": "p", "description": "d1",
+            "notes": "n1"})
+        assert render_tool_call(call) == (
+            '<call name="add_task" phase="p" id="call_abc">\n'
+            "description:\nd1\n"
+            "notes:\nn1\n</call>"
+        ), render_tool_call(call)
+
+    def test_add_task_skips_missing_optional_body(self):
+        call = self.make_call("add_task", {"phase": "p", "description": "d1"})
+        assert render_tool_call(call) == (
+            '<call name="add_task" phase="p" id="call_abc">\n'
+            "description:\nd1\n</call>"
+        ), render_tool_call(call)
+
+    def test_reject_renders_reason_body(self):
+        call = self.make_call("reject", {"reason": "fix it\nnow"})
+        assert render_tool_call(call) == (
+            '<call name="reject" id="call_abc">\nfix it\nnow\n</call>'
+        ), render_tool_call(call)
+
+    def test_complete_task_skips_none_body(self):
+        call = self.make_call("complete_task", {"phase": "p", "sequence": 1,
+            "result": None})
+        assert render_tool_call(call) == (
+            '<call name="complete_task" phase="p" sequence="1" '
             'id="call_abc"></call>'
         ), render_tool_call(call)
 
