@@ -345,6 +345,58 @@ for cls in ().__class__.__bases__[0].__subclasses__():
                 session=session)
         assert "world" == test_file.read_text(), test_file.read_text()
 
+    def test_dotdot_traversal_denied(self):
+        """`..` in an open() path cannot borrow a sibling's permissions."""
+        session = Session("test_session_python_traversal", portable=True)
+        session.dbsession.cwd = str(self.temp_dir)
+        subdir = self.temp_dir / "subdir"
+        subdir.mkdir()
+        (subdir / "ok.txt").write_text("ok")
+        (self.temp_dir / "secret.txt").write_text("secret")
+        session.set_permission(str(self.temp_dir), Permission(0))
+        session.set_permission(str(subdir), Permission(7))
+
+        traversal = f"{subdir}/../secret.txt"
+        for mode in ("r", "w"):
+            with self.assertRaises(VerificationException) as e:
+                python(
+                    f"open('{traversal}', '{mode}')", timeout=5, session=session
+                )
+            assert "Execution error" in str(e.exception), str(e.exception)
+
+        result = python(
+            f"print(open('{subdir / 'ok.txt'}', 'r').read())", timeout=5,
+            session=session
+        )
+        assert "ok" in result[0], result
+
+    @unittest.skipIf(sys.platform == 'win32', 'POSIX-only check')
+    def test_symlink_traversal_denied(self):
+        """A symlink under a granted dir cannot reach an ungranted file."""
+        session = Session("test_session_python_symlink", portable=True)
+        session.dbsession.cwd = str(self.temp_dir)
+        subdir = self.temp_dir / "subdir"
+        subdir.mkdir()
+        (subdir / "ok.txt").write_text("ok")
+        (self.temp_dir / "secret.txt").write_text("secret")
+        session.set_permission(str(self.temp_dir), Permission(0))
+        session.set_permission(str(subdir), Permission(7))
+        os.symlink(self.temp_dir / "secret.txt", subdir / "link")
+
+        for mode in ("r", "w"):
+            with self.assertRaises(VerificationException) as e:
+                python(
+                    f"open('{subdir / 'link'}', '{mode}')", timeout=5,
+                    session=session
+                )
+            assert "Execution error" in str(e.exception), str(e.exception)
+
+        result = python(
+            f"print(open('{subdir / 'ok.txt'}', 'r').read())", timeout=5,
+            session=session
+        )
+        assert "ok" in result[0], result
+
 
 if __name__ == "__main__":
     unittest.main()

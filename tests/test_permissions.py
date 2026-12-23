@@ -10,6 +10,8 @@ from hola.permissions import Permission
 import asyncio
 import os
 import shutil
+import sys
+import tempfile
 import unittest
 
 
@@ -204,6 +206,65 @@ class TestGetFilePermission(TestSessionPermissionSetup):
         self.session.set_permission("/elsewhere/x", Permission(5))
         assert self.session.resolve_permission("/elsewhere/x").value == 5
         assert called == [], called
+
+    def test_dotdot_traversal_denied(self):
+        """`..` segments cannot inherit permissions from non-ancestors."""
+        self.session.set_permission("/tmp/test_dir", Permission(0))
+        self.session.set_permission("/tmp/test_dir/subdir", Permission(7))
+        traversal = "/tmp/test_dir/subdir/../file.txt"
+        assert self.session.resolve_permission(traversal).value == 0
+        assert get_perm(self.session, traversal).value == 0
+
+        temp_dir = Path.cwd() / ".hola" / "sessions" / "perm_test" / "temp"
+        escaped = str(temp_dir / ".." / ".." / "outside.txt")
+        assert self.session.resolve_permission(escaped).value == 4
+
+        self.session.set_permission(os.getcwd(), Permission(0))
+        cwd_escape = f"{os.getcwd()}/subdir/../../outside.txt"
+        assert self.session.resolve_permission(cwd_escape).value == 0
+
+    def test_paths_normalized_in_set_and_remove_permission(self):
+        """set_permission and remove_permission collapse `..` segments."""
+        self.session.set_permission("/tmp/a/b/../c", Permission(4))
+        assert self.session.resolve_permission("/tmp/a/c").value == 4
+        assert self.session.remove_permission("/tmp/a/b/../c") is True
+        assert self.session.resolve_permission("/tmp/a/c").value == 0
+
+    @unittest.skipIf(sys.platform == 'win32', 'POSIX-only check')
+    def test_symlink_under_granted_dir_denied(self):
+        """A symlink inside a granted dir cannot reach outside it."""
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base)
+        self.session.set_permission(str(base), Permission(0))
+        sub = base / "sub"
+        sub.mkdir()
+        self.session.set_permission(str(sub), Permission(7))
+        (base / "outside.txt").write_text("x")
+        os.symlink(base / "outside.txt", sub / "link")
+        assert self.session.resolve_permission(str(sub / "link")).value == 0
+
+        inner = sub / "inner.txt"
+        inner.write_text("y")
+        os.symlink(inner, sub / "inner_link")
+        assert self.session.resolve_permission(
+            str(sub / "inner_link")
+        ).value == 7
+
+    @unittest.skipIf(sys.platform == 'win32', 'POSIX-only check')
+    def test_dotdot_through_symlink(self):
+        """`..` after a symlink resolves at the kernel's target."""
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base)
+        self.session.set_permission(str(base), Permission(0))
+        sub = base / "sub"
+        sub.mkdir()
+        self.session.set_permission(str(sub), Permission(7))
+        outside = base / "outside"
+        outside.mkdir()
+        (base / "file.txt").write_text("x")
+        os.symlink(outside, sub / "link")
+        query = str(sub / "link" / ".." / "file.txt")
+        assert self.session.resolve_permission(query).value == 0
 
 
 class TestPermissionManagement(TestSessionPermissionSetup):

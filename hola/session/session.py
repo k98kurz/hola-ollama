@@ -41,6 +41,14 @@ logger = logging.getLogger(__name__)
 MAX_TASK_DESCRIPTION_LENGTH = 200
 
 
+def _resolve_path(path: Path | str) -> Path:
+    """Resolve `path` to its canonical form, collapsing `.` and `..`
+        and following symlinks, so permission lookups check the file
+        the OS will actually open.
+    """
+    return Path(os.path.realpath(path))
+
+
 def _match_path_with_glob(path: str, pattern: str) -> bool:
     """Match path against glob pattern, supporting ** for recursive matching."""
     path_parts = path.split('/')
@@ -644,7 +652,7 @@ class Session:
             access in the session temp dir, read-only in the cwd, and
             nothing elsewhere.
         """
-        path_obj = Path(path).absolute()
+        path_obj = _resolve_path(path)
         path_str = str(path_obj)
         files = self.dbsession.permissions.get('files', {})
 
@@ -668,12 +676,13 @@ class Session:
                     return perm
             check_path = check_path.parent
 
-        temp_dir_str = str(_get_config(self.portable).path(
+        temp_dir = _resolve_path(_get_config(self.portable).path(
             f"sessions/{self.session_id}/temp"
         ))
-        if path_str.startswith(temp_dir_str):
+        if path_obj.is_relative_to(temp_dir):
             return Permission(7)
-        if self.dbsession.cwd and path_str.startswith(self.dbsession.cwd):
+        cwd = self.dbsession.cwd
+        if cwd and path_obj.is_relative_to(_resolve_path(cwd)):
             return Permission(4)
         return Permission(0)
 
@@ -691,7 +700,7 @@ class Session:
         if missing == 0:
             return granted
         if self.permissions_hook is not None:
-            path_str = str(Path(path).absolute())
+            path_str = str(_resolve_path(path))
             allowed, denial_reasons = await self.permissions_hook(
                 path_str, requested, granted.value
             )
@@ -705,7 +714,7 @@ class Session:
 
     def set_permission(self, path: str, permission: Permission) -> None:
         """Add or update permission for a path pattern."""
-        normalized_path = str(Path(path).absolute())
+        normalized_path = str(_resolve_path(path))
         perms = self.dbsession.permissions
         if 'files' not in perms:
             perms['files'] = {}
@@ -717,7 +726,7 @@ class Session:
         """Remove permission entry for a path pattern. Returns True
             when an entry was actually deleted, False otherwise.
         """
-        normalized_path = str(Path(path).absolute())
+        normalized_path = str(_resolve_path(path))
         perms = self.dbsession.permissions
         if 'files' in perms and normalized_path in perms['files']:
             del perms['files'][normalized_path]

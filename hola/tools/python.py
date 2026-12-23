@@ -258,22 +258,23 @@ class _RestrictedOpenFunc:
             self, file: str | os.PathLike, mode: str = 'r',
             *args: Any, **kwargs: Any
         ) -> Any:
-        perm = self.sess.resolve_permission(file)
+        path_str = os.path.realpath(file)
+        perm = self.sess.resolve_permission(path_str)
 
         required_read = 'r' in mode or '+' in mode
         required_write = 'w' in mode or 'a' in mode or '+' in mode or 'x' in mode
 
         if required_read and not perm.read:
             raise PermissionDeniedError(
-                f"Read permission denied for {file}"
+                f"Read permission denied for {path_str}"
             )
 
         if required_write and not perm.write:
             raise PermissionDeniedError(
-                f"Write permission denied for {file}"
+                f"Write permission denied for {path_str}"
             )
 
-        return self.original_open(file, mode, *args, **kwargs)
+        return self.original_open(path_str, mode, *args, **kwargs)
 
 
 def _receive(queue: Queue, process: Process, timeout: int) -> dict | None:
