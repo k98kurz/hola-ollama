@@ -9,7 +9,7 @@ from typing import Awaitable, Callable
 from hola.client import BaseClient
 from hola.context import calculate_context_size
 from hola.errors import type_assert, value_assert
-from hola.helpers import render_tool_result
+from hola.helpers import render_tool_call, render_tool_result
 from hola.logger import get_logger, log_method_calls
 from hola.permissions import PERM_HOOK_MODES, Permission
 from hola.prompts.adapters import (
@@ -26,7 +26,6 @@ from hola.types import (
 )
 import asyncio
 import contextlib
-import json
 import traceback
 
 
@@ -721,9 +720,7 @@ class ChatHarness:
                     tc_lines = []
                     for tc in tool_calls:
                         tc_lines.append(
-                            f"{YELLOW}<call id={tc.call_id} "
-                            f"name={tc.function.name} "
-                            f"args={json.dumps(tc.function.arguments)} />{RESET}"
+                            f"{YELLOW}{render_tool_call(tc)}{RESET}"
                         )
                     if fsm.current is ResponseState.CALLING_TOOLS:
                         await self.console.write_stream("\n".join(tc_lines) + "\n")
@@ -788,11 +785,7 @@ class ChatHarness:
             lines.append(f"{GREEN}assistant>{RESET} {content}")
 
         for tc in tool_calls:
-            lines.append(
-                f"{YELLOW}<call id={tc.call_id} "
-                f"name={tc.function.name} "
-                f"args={json.dumps(tc.function.arguments)} />{RESET}"
-            )
+            lines.append(f"{YELLOW}{render_tool_call(tc)}{RESET}")
 
         stats = response.stats
         if self.show_stats:
@@ -832,8 +825,7 @@ class ChatHarness:
                     )
                 for tc in m.tool_calls or []:
                     await self.console.write_line(
-                        f"{YELLOW}<call id={tc.call_id} name={tc.function.name} "
-                        f"args={json.dumps(tc.function.arguments)} />{RESET}"
+                        f"{YELLOW}{render_tool_call(tc)}{RESET}"
                     )
                 if m.stats and self.show_stats:
                     await self.console.write_line(f"[stats] {m.stats}\n")

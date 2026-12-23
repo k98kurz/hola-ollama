@@ -1,6 +1,20 @@
+from __future__ import annotations
 from hashlib import sha256
+from typing import TYPE_CHECKING
 import json
 import secrets
+
+if TYPE_CHECKING:
+    from hola.tools.types import ToolCall
+
+
+BUNDLED_BODY_PARAMS = {
+    "write": ("content",),
+    "append": ("content",),
+    "python": ("code",),
+    "edit": ("old_string", "new_string"),
+}
+EDIT_BODY_PREFIXES = {"old_string": "< ", "new_string": "> "}
 
 
 def extract_words(description: str) -> list[str]:
@@ -31,6 +45,53 @@ def random_b62(length: int) -> str:
 def make_call_id(length: int = 16) -> str:
     """Generate a base 62 call ID."""
     return "call_" + random_b62(length)
+
+
+def escape_attr_text(text: str) -> str:
+    """Escape the XML attribute metacharacters in `text` as entities."""
+    for char, entity in (("&", "&amp;"), ("<", "&lt;"), (">", "&gt;"),
+            ('"', "&quot;")):
+        text = text.replace(char, entity)
+    return text
+
+
+def attr_text(value: object) -> str:
+    """Render `value` as text, JSON-serializing non-strings."""
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, default=str, ensure_ascii=False)
+
+
+def attr_value(value: object) -> str:
+    """Render `value` as a single-line, entity-escaped XML attribute."""
+    return escape_attr_text(attr_text(value).replace("\n", "\\n"))
+
+
+def render_tool_call(tool_call: ToolCall) -> str:
+    """Render a tool call as an XML block for console display. The
+        parameters listed in `BUNDLED_BODY_PARAMS` are printed in the
+        block body, with `edit` prefixing each old line with `< ` and
+        each new line with `> `; all other parameters become quoted
+        attributes between the name and the call `id`.
+    """
+    name = tool_call.function.name
+    arguments = tool_call.function.arguments or {}
+    body_params = BUNDLED_BODY_PARAMS.get(name, ())
+    attrs = [f'name="{attr_value(name)}"']
+    attrs += [
+        f'{key}="{attr_value(value)}"'
+        for key, value in arguments.items() if key not in body_params
+    ]
+    attrs.append(f'id="{attr_value(tool_call.call_id)}"')
+    tag = f"<call {' '.join(attrs)}>"
+    body = []
+    for param in body_params:
+        text = attr_text(arguments.get(param, ""))
+        prefix = EDIT_BODY_PREFIXES.get(param, "")
+        body += [f"{prefix}{line}" for line in text.splitlines()]
+    if not body:
+        return f"{tag}</call>"
+    return f"{tag}\n" + "\n".join(body) + "\n</call>"
 
 
 def render_tool_result(result: object) -> str:
