@@ -14,7 +14,7 @@ from hola.session import Session
 from hola.session.exceptions import SessionNotFoundError
 from hola.session.storage import initialize
 from hola.tools import get_tool, tool
-from hola.types import Role
+from hola.types import Message, Role
 from pathlib import Path
 import asyncio
 import importlib.util
@@ -35,6 +35,7 @@ NO_TOOLS_CONTROL = "0,0,1,0"
 THINKING_CONTROL = "0,2,1,0"
 TOOL_CONTROL = '0,0,1,1,run_echo {"text": "hi"}'
 THINKING_TOOL_CONTROL = '0,2,1,1,run_echo {"text": "hi"}'
+FAILING_CONTROL = "0,0,2,0\nfail_after=1"
 DEAD_HOST = "http://127.0.0.1:1"
 
 
@@ -78,18 +79,11 @@ class TestRunOnewshot(unittest.IsolatedAsyncioTestCase):
             show_thinking: bool | None = None, host: str | None = None,
             timeout: int = 10, verbose: bool = False, **kwargs
         ) -> int:
-        if verbose:
-            session = Session(self.session_id, portable=True)
-            config = session.config
-            config.setdefault('harness', {}).setdefault(
-                AGENT_PHASE, {}
-            )['verbose'] = True
-            session.config = config
         with redirect_stdout(self.out), redirect_stderr(self.err):
             return await asyncio.wait_for(
                 run_oneshot(
                     prompt, host or self.url, TEST_MODEL, system, None,
-                    show_thinking, use_ollama=True,
+                    show_thinking, use_ollama=True, verbose=verbose,
                     session_id=self.session_id, **kwargs
                 ), timeout
             )
@@ -149,6 +143,22 @@ class TestRunOnewshot(unittest.IsolatedAsyncioTestCase):
         assert "<call " in err, err
         assert "<tool " not in err, err
 
+    async def test_run_reports_turn_after_compaction(self):
+        """A turn that triggers autocompaction still reports its own
+            messages instead of the compacted history window.
+        """
+        session = Session(self.session_id, portable=True)
+        for i in range(8):
+            session.add_message(
+                TEST_MODEL, AGENT_PHASE,
+                Message(role=Role.USER, content=f"old {i} " * 200),
+            )
+        code = await self.call_run(
+            "new prompt", max_context=1000, compaction_target=10
+        )
+        assert code == 0, code
+        assert "content" in self.out.getvalue(), self.out.getvalue()
+
     async def test_run_thinking_to_stderr(self):
         code = await self.call_run(
             "think", system=THINKING_CONTROL, show_thinking=True
@@ -166,6 +176,16 @@ class TestRunOnewshot(unittest.IsolatedAsyncioTestCase):
     async def test_run_failure_exits_nonzero(self):
         code = await self.call_run("hello", host=DEAD_HOST, timeout=30)
         assert code != 0, code
+        assert "error" in self.err.getvalue().lower(), self.err.getvalue()
+
+    async def test_run_reports_content_before_stream_failure(self):
+        """A stream truncated mid-turn still reports the content
+            collected so far before exiting non-zero.
+        """
+        code = await self.call_run("hello", system=FAILING_CONTROL)
+        assert code != 0, code
+        out = self.out.getvalue()
+        assert "content" in out, out
         assert "error" in self.err.getvalue().lower(), self.err.getvalue()
 
 

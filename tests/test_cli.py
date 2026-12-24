@@ -42,12 +42,15 @@ class TestResolvePermsArg(unittest.TestCase):
 class TestRunExitCodes(unittest.TestCase):
     """`run` reports startup failures through its exit status."""
     def test_rejected_argument_exits_nonzero(self):
-        """A flag value rejected during resolution exits 2."""
+        """A flag value rejected during resolution exits 2 and says
+            why on stderr.
+        """
         result = subprocess.run(
             [*CLI, 'run', 'hi', '--max-context', '0'],
             capture_output=True, text=True, timeout=60,
         )
         assert result.returncode == 2, result.stderr
+        assert 'Error: --max-context' in result.stderr, result.stderr
 
     def test_empty_prompt_exits_nonzero(self):
         """A piped empty prompt exits 2 and says why."""
@@ -57,6 +60,18 @@ class TestRunExitCodes(unittest.TestCase):
         )
         assert result.returncode == 2, result.stderr
         assert 'no prompt given' in result.stderr, result.stderr
+
+    def test_config_error_outweighs_list_sessions(self):
+        """A failed `--conf` load exits 2 even alongside
+            `--list-sessions`.
+        """
+        result = subprocess.run(
+            [*CLI, 'run', '--conf', 'temp/no_such_config.toml',
+             '--list-sessions'],
+            capture_output=True, text=True, timeout=60,
+        )
+        assert result.returncode == 2, result.stderr
+        assert 'Error:' in result.stderr, result.stderr
 
 
 if __name__ == '__main__':

@@ -245,13 +245,14 @@ async def run_oneshot(
         effort: str | None = None, perm_hook: str | None = None,
         compaction_ratio: float | None = None,
         compaction_target: int | None = None,
-        config: AppConfig | None = None,
+        config: AppConfig | None = None, verbose: bool = False,
     ) -> int:
     """Run one prompt through the harness non-interactively and
         return a process exit code. Assistant content goes to stdout
         in message order; thinking and tool calls go to stderr, tool
-        results only when verbose; an error yields a non-zero code.
-        No session banner is printed.
+        results only when verbose is on; an error yields a non-zero
+        code after the turn's output is reported. No session banner
+        is printed.
     """
     console = SilentConsole()
     result = await _setup_harness(
@@ -263,16 +264,21 @@ async def run_oneshot(
     if result is None:
         return 2
     harness, client = result
-    start = len(harness.history)
+    if verbose:
+        harness.verbose = True
+    since = max((m.sequence for m in harness.history), default=0)
     try:
         error = await harness.run_once(prompt)
     finally:
         console.close()
         await client.close()
+    messages = [
+        m for m in harness.session.get_history(
+            harness.phase, only_since_last_compaction=False
+        ) if m.sequence > since and not m.is_compaction
+    ]
+    _report_turn(messages, harness.show_thinking, harness.verbose)
     if error is not None:
         print(f"[error] {error}", file=sys.stderr)
         return 1
-    _report_turn(
-        harness.history[start:], harness.show_thinking, harness.verbose
-    )
     return 0

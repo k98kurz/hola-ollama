@@ -4,8 +4,9 @@
   persistence, permission management, etc; no additional external dependencies
 - New: `hola run` subcommand for non-interactive one-shot prompts: writes
   each assistant message's content to stdout in order, and its thinking
-  and tool calls to stderr (tool results only when verbose), prints no
-  session banner, and exits non-zero on failure
+  and tool calls to stderr (`--verbose` adds tool results); prints no
+  session banner, and reports the turn before exiting non-zero on
+  failure
 - New: Ollama thinking block support in session compaction
 - New: dedicated system for tracking response stats
 - New: synchronous `LRUCache` in `hola.cache`
@@ -63,6 +64,9 @@
     queue now overlaps execution instead of joining first. Child
     processes are reaped and closed on every exit path, and a child that
     dies without reporting is described with its exit status
+  - Argument and config resolution failures now exit non-zero for both
+    `hola chat`, which previously reported success, and `hola run` with
+    `--list-sessions`, and are reported on stderr
 
 ## 0.0.1
 

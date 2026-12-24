@@ -79,7 +79,7 @@ def _import_websearch():
     try:
         import hola.tools.websearch
     except ImportError as e:
-        print(f'Error importing websearch: {e}')
+        print(f'Error importing websearch: {e}', file=sys.stderr)
 
 def resolve_tools_arg(tools_arg: str | None) -> list[ToolDefinition] | None:
     """Resolve a tools argument string to ToolDefinitions.
@@ -105,12 +105,16 @@ def resolve_tools_arg(tools_arg: str | None) -> list[ToolDefinition] | None:
             if name in optional_tools:
                 print(
                     f'Failed to import optional tool {name}; likely missing an '
-                    'optional dependency. Aborting.'
+                    'optional dependency. Aborting.',
+                    file=sys.stderr,
                 )
                 return None
             valid_tools = [t.name for t in list_tools()]
             valid_list = ', '.join(valid_tools)
-            print(f"Error: unknown tool '{name}'. Valid tools: {valid_list}")
+            print(
+                f"Error: unknown tool '{name}'. Valid tools: {valid_list}",
+                file=sys.stderr,
+            )
             return None
         tools.append(td)
     return tools or None
@@ -132,25 +136,31 @@ def resolve_perms_arg(
         if not sep or not path or not mode:
             print(
                 f"Error: invalid permission '{entry}'. Expected "
-                "PATH:MODE, e.g. 'src:rw' or 'temp:7'"
+                "PATH:MODE, e.g. 'src:rw' or 'temp:7'",
+                file=sys.stderr,
             )
             return None
         value = parse_mode(mode)
         if value is None:
             print(
                 f"Error: invalid mode '{mode}' in '{entry}'. Use rwx "
-                'letters or a single digit 0-7'
+                'letters or a single digit 0-7',
+                file=sys.stderr,
             )
             return None
         permissions.append((path, Permission(value)))
     return permissions
 
 
-def _resolve_chat_args(args: argparse.Namespace) -> dict | None:
+def _resolve_chat_args(
+        args: argparse.Namespace
+    ) -> tuple[dict | None, int]:
     """Resolve parsed CLI arguments into the keyword arguments for
-        run_chat or run_oneshot. Returns `None` after printing an
-        error or handling `--list-sessions`, so the caller stops
-        without starting a session.
+        run_chat or run_oneshot. Returns `(kwargs, code)`, where
+        `kwargs` is `None` once an error is printed or
+        `--list-sessions` is handled, and `code` is the exit status
+        the caller must use, so a failed resolution never reports
+        success.
     """
     config = None
     api_key = args.api_key
@@ -159,8 +169,8 @@ def _resolve_chat_args(args: argparse.Namespace) -> dict | None:
             config = load_config(args.conf, GENERATOR_KEYS)
             api_key = resolve_api_key(config.client, api_key)
         except (OSError, ValueError, TypeError) as e:
-            print(f"Error: {e}")
-            return None
+            print(f"Error: {e}", file=sys.stderr)
+            return None, 2
     global_config = args.global_config or bool(
         config is not None and config.session.global_config
     )
@@ -168,7 +178,7 @@ def _resolve_chat_args(args: argparse.Namespace) -> dict | None:
         pairs = list_sessions_with_names(not global_config)
         for sid, name in sorted(pairs):
             print(f"{sid} {name or ''}")
-        return None
+        return None, 0
     load_plugins(portable=not global_config)
     show_thinking = False if args.no_thinking else None
     tools_arg = args.tools
@@ -180,7 +190,7 @@ def _resolve_chat_args(args: argparse.Namespace) -> dict | None:
             )
     tools = resolve_tools_arg(tools_arg)
     if tools_arg is not None and tools is None:
-        return None
+        return None, 2
     permissions = []
     if config is not None:
         for entry in config.permissions:
@@ -188,26 +198,36 @@ def _resolve_chat_args(args: argparse.Namespace) -> dict | None:
             if mode_val is None:
                 print(
                     f"Error: invalid permission mode '{entry.mode}' "
-                    f"for '{entry.path}'"
+                    f"for '{entry.path}'",
+                    file=sys.stderr,
                 )
-                return None
+                return None, 2
             permissions.append((entry.path, Permission(mode_val)))
     cli_perms = resolve_perms_arg(args.perm)
     if args.perm is not None and cli_perms is None:
-        return None
+        return None, 2
     if cli_perms:
         permissions.extend(cli_perms)
     if args.max_context is not None and args.max_context <= 0:
-        print("Error: --max-context must be a positive number")
-        return None
+        print(
+            "Error: --max-context must be a positive number",
+            file=sys.stderr,
+        )
+        return None, 2
     if  (   args.compaction_ratio is not None
             and not 0 < args.compaction_ratio <= 1
         ):
-        print("Error: --compaction-ratio must be in (0, 1]")
-        return None
+        print(
+            "Error: --compaction-ratio must be in (0, 1]",
+            file=sys.stderr,
+        )
+        return None, 2
     if args.compaction_target is not None and args.compaction_target <= 0:
-        print("Error: --compaction-target must be a positive number")
-        return None
+        print(
+            "Error: --compaction-target must be a positive number",
+            file=sys.stderr,
+        )
+        return None, 2
     effort = args.effort
     if effort is not None and not effort.strip():
         effort = None
@@ -221,7 +241,7 @@ def _resolve_chat_args(args: argparse.Namespace) -> dict | None:
         'compaction_ratio': args.compaction_ratio,
         'compaction_target': args.compaction_target,
         'effort': effort, 'perm_hook': args.perm_hook, 'config': config,
-    }
+    }, 0
 
 
 def main() -> None:
@@ -455,6 +475,11 @@ def main() -> None:
         nargs='?',
         default=None,
     )
+    run_parser.add_argument(
+        '--verbose',
+        action='store_true',
+        help='Print tool results to stderr; written to the session config',
+    )
 
     args = parser.parse_args()
 
@@ -469,9 +494,9 @@ def main() -> None:
     elif args.command == 'codex':
         codex_skill_command()
     elif args.command == 'chat':
-        resolved = _resolve_chat_args(args)
+        resolved, status = _resolve_chat_args(args)
         if resolved is None:
-            return
+            sys.exit(status)
         if not sys.stdin.isatty():
             print(
                 "error: chat needs an interactive terminal; pipe a "
@@ -484,9 +509,9 @@ def main() -> None:
         except KeyboardInterrupt:
             pass
     elif args.command == 'run':
-        resolved = _resolve_chat_args(args)
+        resolved, status = _resolve_chat_args(args)
         if resolved is None:
-            sys.exit(0 if args.list_sessions else 2)
+            sys.exit(status)
         prompt = args.prompt
         if prompt is None and not sys.stdin.isatty():
             prompt = sys.stdin.read()
@@ -499,7 +524,9 @@ def main() -> None:
             )
             sys.exit(2)
         try:
-            code = asyncio.run(run_oneshot(prompt, **resolved))
+            code = asyncio.run(
+                run_oneshot(prompt, verbose=args.verbose, **resolved)
+            )
         except KeyboardInterrupt:
             sys.exit(130)
         sys.exit(code)

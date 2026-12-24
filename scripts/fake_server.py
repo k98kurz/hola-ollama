@@ -13,7 +13,10 @@ tool field is `name` or `name {json}`. Each turn sleeps
 chunks, then `n_content` "content " chunks, then the tool
 call. The tool call is included for the first `n_turns`
 turns; later turns emit thinking and content only, so
-harness tool loops terminate. The server is stateless:
+harness tool loops terminate. An optional `fail_after=N`
+line on a later prompt line truncates the stream after N
+chunks, leaving the body unterminated so clients observe a
+mid-stream failure. The server is stateless:
 the current turn is the number of assistant messages
 already in the request's messages array. Stdlib only; no
 dependencies beyond Python itself.
@@ -46,6 +49,7 @@ DEFAULT_N_TURNS = 3
 TIME_BETWEEN_CHUNKS = 0.05
 
 PROMPT_FORMAT = "<n_sleep>,<n_thinking>,<n_content>,<n_turns>,<tool>"
+FAIL_AFTER_PREFIX = "fail_after="
 
 
 @dataclass
@@ -57,6 +61,7 @@ class TurnConfig:
     tool_name: str | None = None
     tool_arguments: dict = field(default_factory=dict)
     n_turns: int = DEFAULT_N_TURNS
+    fail_after: int = 0
 
 
 def warn(message: str) -> None:
@@ -103,12 +108,25 @@ def _parse_tool_line(raw: str | None) -> tuple[str | None, dict]:
     return parts[0], arguments
 
 
+def _fail_after(lines: list[str]) -> int:
+    """Read the `fail_after=N` directive from the control prompt's
+        later lines, defaulting to 0, which never truncates.
+    """
+    for line in lines[1:]:
+        if line.startswith(FAIL_AFTER_PREFIX):
+            return _number(
+                line[len(FAIL_AFTER_PREFIX):], "fail_after", int, 0
+            )
+    return 0
+
+
 def parse_turn_config(system_prompt: str) -> TurnConfig:
     """Parse the one-line control prompt, a CSV of
         `n_sleep,n_thinking,n_content,n_turns,<tool>` where the
         tool field is `name` or `name {json}`. Missing or
         malformed values fall back to `TurnConfig` defaults; extra
-        lines and fields are ignored.
+        fields are ignored, and a `fail_after=N` line on a later
+        line truncates the Ollama-format stream after N chunks.
     """
     lines = [ln.strip() for ln in system_prompt.splitlines() if ln.strip()]
     fields = (lines[0].split(",", 4) if lines else []) + [None] * 5
@@ -120,6 +138,7 @@ def parse_turn_config(system_prompt: str) -> TurnConfig:
         tool_name=tool_name,
         tool_arguments=arguments,
         n_turns=_number(fields[3], "n_turns", int, DEFAULT_N_TURNS),
+        fail_after=_fail_after(lines),
     )
 
 
@@ -333,7 +352,10 @@ class FakeHandler(BaseHTTPRequestHandler):
             self, body: dict, config: TurnConfig, with_tool: bool,
             messages: list
         ) -> None:
-        """Write one turn as chunked NDJSON, flushing per chunk."""
+        """Write one turn as chunked NDJSON, flushing per chunk;
+            `config.fail_after` truncates the stream after that many
+            chunks, leaving the body unterminated.
+        """
         model = body.get("model", "fake")
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson")
@@ -343,9 +365,12 @@ class FakeHandler(BaseHTTPRequestHandler):
         start = time.perf_counter_ns()
         chunks = build_message_chunks(config, model, created_at, with_tool)
         try:
-            for chunk in chunks:
+            for index, chunk in enumerate(chunks):
                 time.sleep(TIME_BETWEEN_CHUNKS)
                 self.write_chunk(chunk)
+                if config.fail_after and index + 1 >= config.fail_after:
+                    self.close_connection = True
+                    return
             eval_duration = time.perf_counter_ns() - start
             prompt_eval_count = _estimate_prompt_tokens(messages)
             self.write_chunk({
