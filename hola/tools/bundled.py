@@ -118,10 +118,11 @@ async def write(path: str, content: str, session: SessionProtocol) -> None:
     if not path_obj.is_absolute():
         path_obj = Path(session.cwd) / path_obj
 
-    if not (await session.get_file_permission(path_obj.parent, 2)).write:
-        raise PermissionDeniedError(
-            f"Write permission denied for parent: {path_obj.parent}"
-        )
+    if not path_obj.parent.exists():
+        if not (await session.get_file_permission(path_obj.parent, 2)).write:
+            raise PermissionDeniedError(
+                f"Write permission denied for parent: {path_obj.parent}"
+            )
 
     if not (await session.get_file_permission(path_obj, 2)).write:
         raise PermissionDeniedError(f"Write permission denied: {path_obj}")
@@ -173,15 +174,19 @@ async def mv(src: str, dst: str, session: SessionProtocol) -> None:
     if not (await session.get_file_permission(src_obj, 2)).write:
         raise PermissionDeniedError(f"Write permission denied: {src_obj}")
 
-    dst_parent = await session.get_file_permission(dst_obj.parent, 6)
-    if not dst_parent.read:
-        raise PermissionDeniedError(
-            f"Read permission denied for parent: {dst_obj.parent}"
-        )
-    if not dst_parent.write:
-        raise PermissionDeniedError(
-            f"Write permission denied for parent: {dst_obj.parent}"
-        )
+    if dst_obj.exists():
+        if not (await session.get_file_permission(dst_obj, 2)).write:
+            raise PermissionDeniedError(f"Write permission denied: {dst_obj}")
+    else:
+        dst_parent = await session.get_file_permission(dst_obj.parent, 6)
+        if not dst_parent.read:
+            raise PermissionDeniedError(
+                f"Read permission denied for parent: {dst_obj.parent}"
+            )
+        if not dst_parent.write:
+            raise PermissionDeniedError(
+                f"Write permission denied for parent: {dst_obj.parent}"
+            )
 
     if not src_obj.exists():
         raise ToolExecutionError(f"Source not found: {src_obj}")
@@ -202,15 +207,19 @@ async def cp(src: str, dst: str, session: SessionProtocol, r: bool = False) -> N
     if not (await session.get_file_permission(src_obj, 4)).read:
         raise PermissionDeniedError(f"Read permission denied: {src_obj}")
 
-    dst_parent = await session.get_file_permission(dst_obj.parent, 6)
-    if not dst_parent.read:
-        raise PermissionDeniedError(
-            f"Read permission denied for parent: {dst_obj.parent}"
-        )
-    if not dst_parent.write:
-        raise PermissionDeniedError(
-            f"Write permission denied for parent: {dst_obj.parent}"
-        )
+    if dst_obj.exists():
+        if not (await session.get_file_permission(dst_obj, 2)).write:
+            raise PermissionDeniedError(f"Write permission denied: {dst_obj}")
+    else:
+        dst_parent = await session.get_file_permission(dst_obj.parent, 6)
+        if not dst_parent.read:
+            raise PermissionDeniedError(
+                f"Read permission denied for parent: {dst_obj.parent}"
+            )
+        if not dst_parent.write:
+            raise PermissionDeniedError(
+                f"Write permission denied for parent: {dst_obj.parent}"
+            )
 
     if not src_obj.exists():
         raise ToolExecutionError(f"Source not found: {src_obj}")
@@ -616,14 +625,14 @@ async def append(path: str, content: str, session: SessionProtocol) -> None:
     if not path_obj.is_absolute():
         path_obj = Path(session.cwd) / path_obj
 
-    if path_obj.exists():
-        if not (await session.get_file_permission(path_obj, 2)).write:
-            raise PermissionDeniedError(f"Write permission denied: {path_obj}")
+    if not path_obj.parent.exists():
+        if not (await session.get_file_permission(path_obj.parent, 2)).write:
+            raise PermissionDeniedError(
+                f"Write permission denied for parent: {path_obj.parent}"
+            )
 
-    if not (await session.get_file_permission(path_obj.parent, 2)).write:
-        raise PermissionDeniedError(
-            f"Write permission denied for parent: {path_obj.parent}"
-        )
+    if not (await session.get_file_permission(path_obj, 2)).write:
+        raise PermissionDeniedError(f"Write permission denied: {path_obj}")
 
     await asyncio.to_thread(_append, path_obj, content)
 

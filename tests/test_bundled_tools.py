@@ -38,6 +38,17 @@ class TestSessionBase(unittest.TestCase):
         """Grant `mode` permission on `path` to the session."""
         self.session.set_permission(str(path), Permission(mode))
 
+    def record_permission_requests(self) -> list:
+        """Install a hook that records requests and allows them all."""
+        requests = []
+
+        async def hook(path, requested, current):
+            requests.append((path, requested, current))
+            return (True, [])
+
+        self.session.set_permission_hook(hook)
+        return requests
+
     def tearDown(self):
         """Clean up after tests."""
         if self.test_dir.exists():
@@ -667,6 +678,47 @@ class TestWrite(TestSessionBase):
         asyncio.run(test())
 
 
+    def test_write_rw_file_in_readonly_dir(self):
+        """A rw file in a read-only dir writes without a permission
+            request; a new file there requests on the file, not the
+            dir.
+        """
+        async def test():
+            sub = Path(self.session.dbsession.cwd) / "sub"
+            sub.mkdir()
+            self.addCleanup(shutil.rmtree, str(sub), True)
+            self.session.set_permission(str(sub), Permission(4))
+            requests = self.record_permission_requests()
+
+            target = sub / "f.txt"
+            target.write_text("old")
+            self.session.set_permission(str(target), Permission(6))
+
+            call = ToolCall(
+                function=ToolCallFunction(
+                    name="write",
+                    arguments={"path": "sub/f.txt", "content": "new"},
+                ),
+            )
+            await execute_tool_call(call, self.session)
+            assert target.read_text() == "new"
+            assert requests == [], requests
+
+            call_new = ToolCall(
+                function=ToolCallFunction(
+                    name="write",
+                    arguments={"path": "sub/g.txt", "content": "x"},
+                ),
+            )
+            await execute_tool_call(call_new, self.session)
+            assert (sub / "g.txt").read_text() == "x"
+            assert len(requests) == 1, requests
+            g_txt = str((sub / "g.txt").resolve())
+            assert requests[0][0] == g_txt, requests
+
+        asyncio.run(test())
+
+
 class TestRm(TestSessionBase):
     def test_rm_success(self):
         async def test():
@@ -825,6 +877,60 @@ class TestMv(TestSessionBase):
         asyncio.run(test())
 
 
+    def test_mv_existing_dst_permissions(self):
+        """A rw dst file in a read-only dir accepts the move without
+            a permission request; a write-denied dst blocks the move
+            even when its parent is granted.
+        """
+        async def test():
+            cwd = Path(self.session.dbsession.cwd)
+            self.permit(cwd)
+            sub = cwd / "sub"
+            sub.mkdir()
+            self.addCleanup(shutil.rmtree, str(sub), True)
+            self.session.set_permission(str(sub), Permission(4))
+
+            src = cwd / "src.txt"
+            src.write_text("content")
+            dst = sub / "dst.txt"
+            dst.write_text("old")
+            self.session.set_permission(str(dst), Permission(6))
+
+            requests = self.record_permission_requests()
+            call = ToolCall(
+                function=ToolCallFunction(
+                    name="mv",
+                    arguments={"src": "src.txt", "dst": "sub/dst.txt"},
+                ),
+            )
+            await execute_tool_call(call, self.session)
+            assert not src.exists()
+            assert dst.read_text() == "content"
+            assert requests == [], requests
+
+            self.session.set_permission_hook(None)
+            self.session.set_permission(str(sub), Permission(7))
+            denied = sub / "denied.txt"
+            denied.write_text("old")
+            self.session.set_permission(str(denied), Permission(0))
+            src2 = cwd / "src2.txt"
+            src2.write_text("content")
+            self.addCleanup(src2.unlink)
+
+            call_denied = ToolCall(
+                function=ToolCallFunction(
+                    name="mv",
+                    arguments={"src": "src2.txt", "dst": "sub/denied.txt"},
+                ),
+            )
+            with self.assertRaises(ToolExecutionError) as cm:
+                await execute_tool_call(call_denied, self.session)
+            assert "permission denied" in str(cm.exception).lower()
+            assert denied.read_text() == "old"
+
+        asyncio.run(test())
+
+
 class TestCp(TestSessionBase):
     def test_cp_success(self):
         async def test():
@@ -932,6 +1038,57 @@ class TestCp(TestSessionBase):
 
             shutil.rmtree(test_dir)
             shutil.rmtree(dstdir)
+
+        asyncio.run(test())
+
+
+    def test_cp_existing_dst_permissions(self):
+        """A rw dst file in a read-only dir accepts the copy without
+            a permission request; a write-denied dst blocks the copy
+            even when its parent is granted.
+        """
+        async def test():
+            cwd = Path(self.session.dbsession.cwd)
+            self.permit(cwd)
+            sub = cwd / "sub"
+            sub.mkdir()
+            self.addCleanup(shutil.rmtree, str(sub), True)
+            self.session.set_permission(str(sub), Permission(4))
+
+            src = cwd / "src.txt"
+            src.write_text("content")
+            self.addCleanup(src.unlink)
+            dst = sub / "dst.txt"
+            dst.write_text("old")
+            self.session.set_permission(str(dst), Permission(6))
+
+            requests = self.record_permission_requests()
+            call = ToolCall(
+                function=ToolCallFunction(
+                    name="cp",
+                    arguments={"src": "src.txt", "dst": "sub/dst.txt"},
+                ),
+            )
+            await execute_tool_call(call, self.session)
+            assert dst.read_text() == "content"
+            assert requests == [], requests
+
+            self.session.set_permission_hook(None)
+            self.session.set_permission(str(sub), Permission(7))
+            denied = sub / "denied.txt"
+            denied.write_text("old")
+            self.session.set_permission(str(denied), Permission(0))
+
+            call_denied = ToolCall(
+                function=ToolCallFunction(
+                    name="cp",
+                    arguments={"src": "src.txt", "dst": "sub/denied.txt"},
+                ),
+            )
+            with self.assertRaises(ToolExecutionError) as cm:
+                await execute_tool_call(call_denied, self.session)
+            assert "permission denied" in str(cm.exception).lower()
+            assert denied.read_text() == "old"
 
         asyncio.run(test())
 
@@ -1387,6 +1544,34 @@ class TestAppend(TestSessionBase):
 
             test_file.unlink()
             shutil.rmtree(subdir)
+
+        asyncio.run(test())
+
+
+    def test_append_rw_file_in_readonly_dir(self):
+        """A rw file in a read-only dir appends without a permission
+            request.
+        """
+        async def test():
+            sub = Path(self.session.dbsession.cwd) / "sub"
+            sub.mkdir()
+            self.addCleanup(shutil.rmtree, str(sub), True)
+            self.session.set_permission(str(sub), Permission(4))
+            requests = self.record_permission_requests()
+
+            target = sub / "f.txt"
+            target.write_text("hello ")
+            self.session.set_permission(str(target), Permission(6))
+
+            call = ToolCall(
+                function=ToolCallFunction(
+                    name="append",
+                    arguments={"path": "sub/f.txt", "content": "world"},
+                ),
+            )
+            await execute_tool_call(call, self.session)
+            assert target.read_text() == "hello world"
+            assert requests == [], requests
 
         asyncio.run(test())
 
