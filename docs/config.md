@@ -1,6 +1,10 @@
 ```toml
 # Example `hola chat --conf` file demonstrating every supported
-# TOML config key.
+# TOML config key. When `--conf` is omitted, `conf/default.toml` in
+# the selected config directory is loaded automatically if it
+# exists: `./.hola/conf/default.toml`, or the global config
+# directory with `--global-config`. An invalid auto-discovered
+# file exits with status 2, as with `--conf`.
 #
 # Precedence: CLI flag > TOML > stored session config > built-in
 # defaults. There is no ${...} interpolation; secrets are meant to

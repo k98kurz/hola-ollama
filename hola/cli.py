@@ -12,6 +12,7 @@ from hola.session import list_sessions_with_names
 from hola.plugins import load_plugins
 from hola.tools import get_tool, list_tools
 from hola.tools.types import ToolDefinition
+from crossconfig import get_config
 import argparse
 import asyncio
 import shutil
@@ -164,9 +165,17 @@ def _resolve_chat_args(
     """
     config = None
     api_key = args.api_key
-    if args.conf:
+    conf_path = args.conf
+    if conf_path is None:
+        portable = not args.global_config
+        candidate = get_config(
+            ".hola" if portable else "hola", portable=portable
+        ).path("conf/default.toml")
+        if candidate.is_file():
+            conf_path = str(candidate)
+    if conf_path is not None:
         try:
-            config = load_config(args.conf, GENERATOR_KEYS)
+            config = load_config(conf_path, GENERATOR_KEYS)
             api_key = resolve_api_key(config.client, api_key)
         except (OSError, ValueError, TypeError) as e:
             print(f"Error: {e}", file=sys.stderr)
@@ -408,7 +417,11 @@ def main() -> None:
     chat_parser.add_argument(
         '--conf',
         metavar='PATH',
-        help='Path to a TOML configuration file',
+        help=(
+            'Path to a TOML configuration file; when omitted, '
+            'conf/default.toml in the selected config directory is '
+            'loaded automatically if it exists'
+        ),
         default=None,
     )
 

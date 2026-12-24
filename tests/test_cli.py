@@ -4,8 +4,11 @@ Tests for CLI argument resolution helpers and `run` exit codes.
 
 from hola.cli import resolve_perms_arg
 from hola.permissions import Permission
+from pathlib import Path
+import os
 import subprocess
 import sys
+import tempfile
 import unittest
 
 
@@ -72,6 +75,70 @@ class TestRunExitCodes(unittest.TestCase):
         )
         assert result.returncode == 2, result.stderr
         assert 'Error:' in result.stderr, result.stderr
+
+
+class TestDefaultConfDiscovery(unittest.TestCase):
+    """Without --conf, `conf/default.toml` in the selected config
+        directory is loaded automatically.
+    """
+
+    def _run(self, root, *args, list_sessions=True):
+        home = root / 'home'
+        home.mkdir(parents=True, exist_ok=True)
+        command = [*CLI, 'run', *args]
+        if list_sessions:
+            command.append('--list-sessions')
+        return subprocess.run(
+            command,
+            cwd=root, env={**os.environ, 'HOME': str(home)},
+            capture_output=True, text=True, timeout=60,
+        )
+
+    def _write_default(self, base, text):
+        path = Path(base) / 'conf' / 'default.toml'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def test_invalid_portable_default_exits_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_default(root / '.hola', '[bogus]\n')
+            result = self._run(root)
+            assert result.returncode == 2, result.stdout + result.stderr
+            assert 'Error:' in result.stderr, result.stderr
+
+    def test_global_default_only_with_global_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_default(
+                root / 'home' / '.config' / 'hola', '[bogus]\n'
+            )
+            result = self._run(root)
+            assert result.returncode == 0, result.stdout + result.stderr
+            result = self._run(root, '--global-config')
+            assert result.returncode == 2, result.stdout + result.stderr
+            assert 'Error:' in result.stderr, result.stderr
+
+    def test_default_tools_are_applied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_default(
+                root / '.hola',
+                '[phases.AGENT]\ntools = ["no_such_tool"]\n',
+            )
+            result = self._run(root, 'hi', list_sessions=False)
+            assert result.returncode == 2, result.stdout + result.stderr
+            assert 'unknown tool' in result.stderr, result.stderr
+
+    def test_explicit_conf_overrides_invalid_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_default(root / '.hola', '[bogus]\n')
+            explicit = root / 'explicit.toml'
+            explicit.write_text('[client]\nhost = "http://example:1234"\n')
+            result = self._run(root, '--conf', str(explicit))
+            assert result.returncode == 0, result.stdout + result.stderr
 
 
 if __name__ == '__main__':
