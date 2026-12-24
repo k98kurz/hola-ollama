@@ -1,10 +1,15 @@
 """
-Tests for CLI argument resolution helpers.
+Tests for CLI argument resolution helpers and `run` exit codes.
 """
 
 from hola.cli import resolve_perms_arg
 from hola.permissions import Permission
+import subprocess
+import sys
 import unittest
+
+
+CLI = [sys.executable, '-m', 'hola.cli']
 
 
 class TestResolvePermsArg(unittest.TestCase):
@@ -32,6 +37,26 @@ class TestResolvePermsArg(unittest.TestCase):
         """Missing colon, empty path, empty mode, and bad modes fail."""
         for entry in ['nocolon', ':rw', 'src:', 'src:9', 'src:rq']:
             assert resolve_perms_arg([entry]) is None, entry
+
+
+class TestRunExitCodes(unittest.TestCase):
+    """`run` reports startup failures through its exit status."""
+    def test_rejected_argument_exits_nonzero(self):
+        """A flag value rejected during resolution exits 2."""
+        result = subprocess.run(
+            [*CLI, 'run', 'hi', '--max-context', '0'],
+            capture_output=True, text=True, timeout=60,
+        )
+        assert result.returncode == 2, result.stderr
+
+    def test_empty_prompt_exits_nonzero(self):
+        """A piped empty prompt exits 2 and says why."""
+        result = subprocess.run(
+            [*CLI, 'run'], input='', capture_output=True, text=True,
+            timeout=60,
+        )
+        assert result.returncode == 2, result.stderr
+        assert 'no prompt given' in result.stderr, result.stderr
 
 
 if __name__ == '__main__':

@@ -11,7 +11,7 @@ import shutil
 import unittest
 from pathlib import Path
 from hola.cui.basic import ainput
-from hola.cui.basic.ainput import Console
+from hola.cui.basic.ainput import Console, SilentConsole
 from hola.cui.basic.harness import ChatHarness
 from hola.errors import ToolExecutionError
 from hola.session.session import Session
@@ -494,6 +494,36 @@ class TestToolApprovalE2E(HarnessPermissionTest):
         asyncio.run(run())
         assert Path(target).read_text() == "hi"
         Path(target).unlink()
+
+
+class TestNonInteractiveApproval(unittest.TestCase):
+    """`ask` must not block when the console cannot prompt for it."""
+    def setUp(self):
+        """Build a harness on a console that discards output and has
+            no input method.
+        """
+        initialize(True)
+        self.session = Session("harness_silent_approval", portable=True)
+        self.harness = ChatHarness(
+            None, "test", SilentConsole(), tools=[get_tool("write")],
+            session=self.session,
+        )
+
+    def tearDown(self):
+        """Remove the scratch store."""
+        shutil.rmtree(Path.cwd() / ".hola", ignore_errors=True)
+
+    def test_ask_denies_without_a_prompt(self):
+        """A silent console cannot prompt, so `ask` denies at once."""
+        async def run():
+            return await asyncio.wait_for(
+                self.session.get_file_permission("/tmp/harness_silent.txt", 2),
+                2,
+            )
+
+        perm = asyncio.run(run())
+        assert perm.value == 0, perm
+        assert self.harness._pending_approval is None
 
 
 if __name__ == "__main__":

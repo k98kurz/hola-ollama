@@ -1,7 +1,9 @@
 from pathlib import Path
 from importlib.resources import files
 from hola.cui.basic import AGENT_PHASE
-from hola.cui.basic.chat import DEFAULT_HOST, DEFAULT_MODEL, run_chat
+from hola.cui.basic.chat import (
+    DEFAULT_HOST, DEFAULT_MODEL, run_chat, run_oneshot
+)
 from hola.cui.basic.commands import parse_mode
 from hola.config import load_config, resolve_api_key
 from hola.permissions import PERM_HOOK_MODES, Permission
@@ -13,6 +15,7 @@ from hola.tools.types import ToolDefinition
 import argparse
 import asyncio
 import shutil
+import sys
 
 
 def get_skill_command(output_dir: str | None = None) -> None:
@@ -141,6 +144,84 @@ def resolve_perms_arg(
             return None
         permissions.append((path, Permission(value)))
     return permissions
+
+
+def _resolve_chat_args(args: argparse.Namespace) -> dict | None:
+    """Resolve parsed CLI arguments into the keyword arguments for
+        run_chat or run_oneshot. Returns `None` after printing an
+        error or handling `--list-sessions`, so the caller stops
+        without starting a session.
+    """
+    config = None
+    api_key = args.api_key
+    if args.conf:
+        try:
+            config = load_config(args.conf, GENERATOR_KEYS)
+            api_key = resolve_api_key(config.client, api_key)
+        except (OSError, ValueError, TypeError) as e:
+            print(f"Error: {e}")
+            return None
+    global_config = args.global_config or bool(
+        config is not None and config.session.global_config
+    )
+    if args.list_sessions:
+        pairs = list_sessions_with_names(not global_config)
+        for sid, name in sorted(pairs):
+            print(f"{sid} {name or ''}")
+        return None
+    load_plugins(portable=not global_config)
+    show_thinking = False if args.no_thinking else None
+    tools_arg = args.tools
+    if tools_arg is None and config is not None:
+        agent = config.phases.get(AGENT_PHASE)
+        if agent is not None and agent.tools:
+            tools_arg = (
+                '*' if agent.tools == ['*'] else ','.join(agent.tools)
+            )
+    tools = resolve_tools_arg(tools_arg)
+    if tools_arg is not None and tools is None:
+        return None
+    permissions = []
+    if config is not None:
+        for entry in config.permissions:
+            mode_val = parse_mode(entry.mode)
+            if mode_val is None:
+                print(
+                    f"Error: invalid permission mode '{entry.mode}' "
+                    f"for '{entry.path}'"
+                )
+                return None
+            permissions.append((entry.path, Permission(mode_val)))
+    cli_perms = resolve_perms_arg(args.perm)
+    if args.perm is not None and cli_perms is None:
+        return None
+    if cli_perms:
+        permissions.extend(cli_perms)
+    if args.max_context is not None and args.max_context <= 0:
+        print("Error: --max-context must be a positive number")
+        return None
+    if  (   args.compaction_ratio is not None
+            and not 0 < args.compaction_ratio <= 1
+        ):
+        print("Error: --compaction-ratio must be in (0, 1]")
+        return None
+    if args.compaction_target is not None and args.compaction_target <= 0:
+        print("Error: --compaction-target must be a positive number")
+        return None
+    effort = args.effort
+    if effort is not None and not effort.strip():
+        effort = None
+    return {
+        'host': args.host, 'model': args.model, 'system': args.system,
+        'api_key': api_key, 'show_thinking': show_thinking,
+        'tools': tools, 'use_ollama': args.ollama, 'use_xml': args.xml,
+        'global_config': global_config, 'log_level': args.log_level,
+        'session_id': args.session, 'permissions': permissions or None,
+        'max_context': args.max_context,
+        'compaction_ratio': args.compaction_ratio,
+        'compaction_target': args.compaction_target,
+        'effort': effort, 'perm_hook': args.perm_hook, 'config': config,
+    }
 
 
 def main() -> None:
@@ -358,6 +439,23 @@ def main() -> None:
         ),
     )
 
+    run_parser = subparsers.add_parser(
+        'run',
+        parents=[chat_parser],
+        help='run: Process a single prompt non-interactively and exit',
+        description=(
+            'Process a single prompt non-interactively: assistant '
+            'content goes to stdout, thinking and tool calls to '
+            'stderr, and tool results only when verbose'
+        ),
+    )
+    run_parser.add_argument(
+        'prompt',
+        help='Prompt text; read from stdin when omitted',
+        nargs='?',
+        default=None,
+    )
+
     args = parser.parse_args()
 
     if args.command == 'skill':
@@ -371,84 +469,40 @@ def main() -> None:
     elif args.command == 'codex':
         codex_skill_command()
     elif args.command == 'chat':
-        config = None
-        api_key = args.api_key
-        if args.conf:
-            try:
-                config = load_config(args.conf, GENERATOR_KEYS)
-                api_key = resolve_api_key(config.client, api_key)
-            except (OSError, ValueError, TypeError) as e:
-                print(f"Error: {e}")
-                return
-        global_config = args.global_config or bool(
-            config is not None and config.session.global_config
-        )
-        if args.list_sessions:
-            pairs = list_sessions_with_names(not global_config)
-            for sid, name in sorted(pairs):
-                print(f"{sid} {name or ''}")
+        resolved = _resolve_chat_args(args)
+        if resolved is None:
             return
-        load_plugins(portable=not global_config)
-        show_thinking = False if args.no_thinking else None
-        tools_arg = args.tools
-        if tools_arg is None and config is not None:
-            agent = config.phases.get(AGENT_PHASE)
-            if agent is not None and agent.tools:
-                tools_arg = (
-                    '*' if agent.tools == ['*'] else ','.join(agent.tools)
-                )
-        tools = resolve_tools_arg(tools_arg)
-        if tools_arg is not None and tools is None:
-            return
-        permissions = []
-        if config is not None:
-            for entry in config.permissions:
-                mode_val = parse_mode(entry.mode)
-                if mode_val is None:
-                    print(
-                        f"Error: invalid permission mode '{entry.mode}' "
-                        f"for '{entry.path}'"
-                    )
-                    return
-                permissions.append((entry.path, Permission(mode_val)))
-        cli_perms = resolve_perms_arg(args.perm)
-        if args.perm is not None and cli_perms is None:
-            return
-        if cli_perms:
-            permissions.extend(cli_perms)
-        if args.max_context is not None and args.max_context <= 0:
-            print("Error: --max-context must be a positive number")
-            return
-        if  (   args.compaction_ratio is not None
-                and not 0 < args.compaction_ratio <= 1
-            ):
-            print("Error: --compaction-ratio must be in (0, 1]")
-            return
-        if args.compaction_target is not None and args.compaction_target <= 0:
-            print("Error: --compaction-target must be a positive number")
-            return
-        if args.effort is not None and not args.effort.strip():
-            args.effort = None
-        try:
-            asyncio.run(
-                run_chat(
-                    args.host, args.model, args.system, api_key,
-                    show_thinking, tools,
-                    use_ollama=args.ollama, use_xml=args.xml,
-                    global_config=global_config,
-                    log_level=args.log_level,
-                    session_id=args.session,
-                    permissions=permissions or None,
-                    max_context=args.max_context,
-                    compaction_ratio=args.compaction_ratio,
-                    compaction_target=args.compaction_target,
-                    effort=args.effort,
-                    perm_hook=args.perm_hook,
-                    config=config,
-                )
+        if not sys.stdin.isatty():
+            print(
+                "error: chat needs an interactive terminal; pipe a "
+                "prompt with `hola run` instead",
+                file=sys.stderr,
             )
+            sys.exit(2)
+        try:
+            asyncio.run(run_chat(**resolved))
         except KeyboardInterrupt:
             pass
+    elif args.command == 'run':
+        resolved = _resolve_chat_args(args)
+        if resolved is None:
+            sys.exit(0 if args.list_sessions else 2)
+        prompt = args.prompt
+        if prompt is None and not sys.stdin.isatty():
+            prompt = sys.stdin.read()
+        prompt = (prompt or "").strip()
+        if not prompt:
+            print(
+                "error: no prompt given; pass one as an argument "
+                "or pipe it in",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        try:
+            code = asyncio.run(run_oneshot(prompt, **resolved))
+        except KeyboardInterrupt:
+            sys.exit(130)
+        sys.exit(code)
     else:
         parser.print_help()
 

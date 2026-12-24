@@ -67,6 +67,7 @@ class ChatHarness:
         self.queue: WorkQueue[Message | CompactJob] = WorkQueue()
         self._worker_task: asyncio.Task | None = None
         self._bg_tasks: set[asyncio.Task] = set()
+        self._last_error: BaseException | None = None
         self.session = session
         self.phase = phase
         tools = tools or []
@@ -303,13 +304,16 @@ class ChatHarness:
         """Handle missing permission bits according to `perm_hook`.
             `deny` refuses without prompting; `allow` approves
             transiently without persisting; `ask` writes a prompt,
-            then waits for `/allow`, `/allow once`, or `/deny`. A
-            plain approval persists the new bits on the session.
+            then waits for `/allow`, `/allow once`, or `/deny`, and
+            denies at once when the console cannot prompt. A plain
+            approval persists the new bits on the session.
         """
         if self.perm_hook == "deny":
             return (False, ["permission hook denies request"])
         if self.perm_hook == "allow":
             return (True, [])
+        if not hasattr(self.console, "ainput"):
+            return (False, ["no interactive console to prompt"])
         if self._pending_approval is not None:
             return (False, ["another permission request is pending"])
         missing = requested & ~current
@@ -531,14 +535,36 @@ class ChatHarness:
                 if line:
                     await self.submit(line)
         finally:
-            self._worker_task.cancel()
-            for task in self._bg_tasks:
-                task.cancel()
+            await self._shutdown_worker()
 
-            await asyncio.gather(self._worker_task, return_exceptions=True)
+    async def run_once(self, text: str) -> BaseException | None:
+        """Process one user message through the worker to completion,
+            running the full tool loop, then shut the worker down.
+            Returns the error that aborted the turn, or None on
+            success.
+        """
+        self._last_error = None
+        self.spawn_worker()
+        try:
+            self.rollback_buffer.clear()
+            self.queue.put_nowait(Message(role=Role.USER, content=text))
+            await self.queue.join()
+        finally:
+            await self._shutdown_worker()
+        return self._last_error
 
-            await asyncio.gather(*self._bg_tasks, return_exceptions=True)
-            self._worker_task = None
+    async def _shutdown_worker(self) -> None:
+        """Cancel the worker and any background tasks, then await
+            their completion and clear the worker reference.
+        """
+        self._worker_task.cancel()
+        for task in self._bg_tasks:
+            task.cancel()
+
+        await asyncio.gather(self._worker_task, return_exceptions=True)
+
+        await asyncio.gather(*self._bg_tasks, return_exceptions=True)
+        self._worker_task = None
 
     async def _handle_block_request(self) -> bool | None:
         await self.console.write_line(
@@ -581,6 +607,7 @@ class ChatHarness:
                     await self._process_message(item)
             except Exception as error:
                 get_logger().error("Worker item failed: %s", error)
+                self._last_error = error
                 with contextlib.suppress(Exception):
                     await self.console.write_stream(
                         f"{RED}[error] {error}{RESET}\n"
@@ -636,6 +663,7 @@ class ChatHarness:
                 raise
             except Exception as error:
                 get_logger().error("Chat request failed: %s", error)
+                self._last_error = error
                 self.history.pop()
                 self.session.clear_history(
                     phase=self.phase,
@@ -754,6 +782,7 @@ class ChatHarness:
                     break
         except Exception as e:
             get_logger().error("Streaming response failed: %s", e)
+            self._last_error = e
             await self.console.write_stream(f"{RED}[error] {e}{RESET}\n")
             if self.verbose:
                 await self.console.write_stream(

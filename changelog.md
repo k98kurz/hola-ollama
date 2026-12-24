@@ -1,7 +1,11 @@
 ## 0.0.2 (WIP)
 
-- New: basic CUI harness with async input and console streaming; no external
-  dependencies
+- New: `hola chat` basic CUI harness with async input, console streaming, session
+  persistence, permission management, etc; no additional external dependencies
+- New: `hola run` subcommand for non-interactive one-shot prompts: writes
+  each assistant message's content to stdout in order, and its thinking
+  and tool calls to stderr (tool results only when verbose), prints no
+  session banner, and exits non-zero on failure
 - New: Ollama thinking block support in session compaction
 - New: dedicated system for tracking response stats
 - New: synchronous `LRUCache` in `hola.cache`

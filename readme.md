@@ -108,7 +108,7 @@ or
 python -m unittest
 ```
 
-There are currently 816 tests.
+There are currently 826 tests.
 
 ## Contributing
 

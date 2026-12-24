@@ -5,18 +5,21 @@ API keys, tool selection, and a thinking-mode toggle.
 """
 
 from . import AGENT_PHASE, ChatHarness, Console
-from .ainput import CYAN, RESET
+from .ainput import CYAN, RESET, SilentConsole
 from .commands import (
     confirm_create_session, resolve_target, write_default_model
 )
 from hola.client import BaseClient, ClientConfig
 from hola.config import AppConfig, apply_to_session, resolve_api_key
 from hola.errors import value_assert
+from hola.helpers import render_tool_call
 from hola.logger import get_logger, set_log_level
 from hola.ollama import OllamaClient
 from hola.permissions import PERM_HOOK_MODES, Permission
 from hola.session import Session, create_session, session_exists
 from hola.tools.types import ToolDefinition
+from hola.types import Message, Role
+import sys
 
 
 DEFAULT_HOST = "http://localhost:11434"
@@ -24,45 +27,22 @@ DEFAULT_MODEL = "gemma4"
 DEFAULT_PROMPT = f"{CYAN}you>{RESET} "
 
 
-async def run_chat(
-        host: str | None = None, model: str | None = None,
-        system: str | None = None, api_key: str | None = None,
-        show_thinking: bool | None = None,
-        tools: list[ToolDefinition] | None = None,
-        use_ollama: bool = False, use_xml: bool = False,
-        global_config: bool = False, log_level: str | None = None,
-        session_id: str | None = None,
-        permissions: list[tuple[str, Permission]] | None = None,
-        max_context: int | None = None, *,
-        effort: str | None = None, perm_hook: str | None = None,
-        compaction_ratio: float | None = None,
-        compaction_target: int | None = None,
-        config: AppConfig | None = None,
-    ) -> None:
-    """Run the chat harness until input ends. A new session is
-        created when `session_id` is `None`. `model` selects the
-        active model: when given it is written into the session's
-        `models.DEFAULT` config, overwriting any stored value on
-        resume; when omitted the stored model is kept, falling back
-        to `DEFAULT_MODEL`. `system` sets the phase system prompt:
-        when given it is written into the session's
-        `phase_instructions` config, overwriting any stored value
-        on resume; when omitted the stored prompt is kept.
-        `max_context`, when given, is written into the session's
-        context configuration, including when resuming an existing
-        session. `compaction_ratio` and `compaction_target`, when
-        given, are written into the session's compaction
-        configuration the same way; `compaction_target` overrides
-        `compaction_ratio` for the agent phase. `effort`, when
-        given, is written into the
-        session's `harness` configuration, including when resuming
-        an existing session; when omitted the stored effort is
-        kept. `perm_hook`, when given, is written into the
-        session's `harness` configuration, including when resuming
-        an existing session; when omitted the stored value is
-        kept. `show_thinking`, when given, overrides the stored
-        `show_thinking` value; when omitted the stored value is
-        kept, defaulting to showing thinking.
+async def _setup_harness(
+        host: str | None, model: str | None, system: str | None,
+        api_key: str | None, show_thinking: bool | None,
+        tools: list[ToolDefinition] | None, use_ollama: bool,
+        use_xml: bool, global_config: bool, log_level: str | None,
+        session_id: str | None,
+        permissions: list[tuple[str, Permission]] | None,
+        max_context: int | None, effort: str | None, perm_hook: str | None,
+        compaction_ratio: float | None, compaction_target: int | None,
+        config: AppConfig | None, *, interactive: bool, console: Console,
+    ) -> tuple[ChatHarness, BaseClient] | None:
+    """Build the client and harness for a chat turn, resolving the
+        session and writing configuration. Returns `(harness,
+        client)`, or `None` when an interactive session prompt is
+        declined. `interactive` gates the banner, permission notices,
+        and the create-session prompt.
     """
     value_assert(
         max_context is None or max_context > 0,
@@ -107,10 +87,11 @@ async def run_chat(
     if session_id is None:
         session = create_session(portable=portable)
     else:
-        existed = session_exists(session_id, portable)
-        if not existed and not await confirm_create_session(session_id):
-            print(f"Session '{session_id}' not found; aborting.")
-            return
+        if interactive:
+            existed = session_exists(session_id, portable)
+            if not existed and not await confirm_create_session(session_id):
+                print(f"Session '{session_id}' not found; aborting.")
+                return None
         session = Session(session_id, portable)
     if config is not None:
         apply_to_session(session, config)
@@ -134,12 +115,14 @@ async def run_chat(
                 AGENT_PHASE: compaction_target,
             }
         session.config = session_config
-    print(f"session: {session.session_id}")
+    if interactive:
+        print(f"session: {session.session_id}")
     if permissions:
         for path, permission in permissions:
             target = resolve_target(path, session.cwd)
             session.set_permission(str(target), permission)
-            print(f"granted {permission.value} on {target}")
+            if interactive:
+                print(f"granted {permission.value} on {target}")
 
     client_kwargs = {'base_url': host, 'timeout': 300.0, 'api_key': api_key}
     if config is not None:
@@ -154,7 +137,6 @@ async def run_chat(
         OllamaClient(host, 120.0, client_config) if use_ollama
         else BaseClient(client_config)
     )
-    console = Console(DEFAULT_PROMPT)
     max_tool_calls = 999
     if config is not None:
         agent = config.phases.get(AGENT_PHASE)
@@ -166,8 +148,131 @@ async def run_chat(
         tools=tools, session=session,
         use_xml=use_xml, effort=effort, perm_hook=perm_hook,
     )
+    return harness, client
+
+
+def _report_turn(
+        messages: list[Message], show_thinking: bool, verbose: bool
+    ) -> None:
+    """Write a completed turn to the output streams in message
+        order: assistant content to stdout, and thinking and tool
+        calls to stderr, plus tool results when verbose.
+    """
+    for m in messages:
+        if m.role is Role.ASSISTANT:
+            if show_thinking and m.thinking:
+                print(f"<thought>\n{m.thinking}\n</thought>", file=sys.stderr)
+            if m.content:
+                print(m.content)
+                sys.stdout.flush()
+            for tc in m.tool_calls or []:
+                print(render_tool_call(tc), file=sys.stderr)
+        elif m.role is Role.TOOL and verbose:
+            print(
+                f"<tool tool_name={m.tool_name} callid={m.call_id}>"
+                f"{m.content}</tool>",
+                file=sys.stderr,
+            )
+
+
+async def run_chat(
+        host: str | None = None, model: str | None = None,
+        system: str | None = None, api_key: str | None = None,
+        show_thinking: bool | None = None,
+        tools: list[ToolDefinition] | None = None,
+        use_ollama: bool = False, use_xml: bool = False,
+        global_config: bool = False, log_level: str | None = None,
+        session_id: str | None = None,
+        permissions: list[tuple[str, Permission]] | None = None,
+        max_context: int | None = None, *,
+        effort: str | None = None, perm_hook: str | None = None,
+        compaction_ratio: float | None = None,
+        compaction_target: int | None = None,
+        config: AppConfig | None = None,
+    ) -> None:
+    """Run the chat harness until input ends. A new session is
+        created when `session_id` is `None`. `model` selects the
+        active model: when given it is written into the session's
+        `models.DEFAULT` config, overwriting any stored value on
+        resume; when omitted the stored model is kept, falling back
+        to `DEFAULT_MODEL`. `system` sets the phase system prompt:
+        when given it is written into the session's
+        `phase_instructions` config, overwriting any stored value
+        on resume; when omitted the stored prompt is kept.
+        `max_context`, when given, is written into the session's
+        context configuration, including when resuming an existing
+        session. `compaction_ratio` and `compaction_target`, when
+        given, are written into the session's compaction
+        configuration the same way; `compaction_target` overrides
+        `compaction_ratio` for the agent phase. `effort`, when
+        given, is written into the
+        session's `harness` configuration, including when resuming
+        an existing session; when omitted the stored effort is
+        kept. `perm_hook`, when given, is written into the
+        session's `harness` configuration, including when resuming
+        an existing session; when omitted the stored value is
+        kept. `show_thinking`, when given, overrides the stored
+        `show_thinking` value; when omitted the stored value is
+        kept, defaulting to showing thinking.
+    """
+    console = Console(DEFAULT_PROMPT)
+    result = await _setup_harness(
+        host, model, system, api_key, show_thinking, tools,
+        use_ollama, use_xml, global_config, log_level, session_id,
+        permissions, max_context, effort, perm_hook, compaction_ratio,
+        compaction_target, config, interactive=True, console=console,
+    )
+    if result is None:
+        return
+    harness, client = result
     try:
         await harness.run()
     finally:
         console.close()
         await client.close()
+
+
+async def run_oneshot(
+        prompt: str, host: str | None = None, model: str | None = None,
+        system: str | None = None, api_key: str | None = None,
+        show_thinking: bool | None = None,
+        tools: list[ToolDefinition] | None = None,
+        use_ollama: bool = False, use_xml: bool = False,
+        global_config: bool = False, log_level: str | None = None,
+        session_id: str | None = None,
+        permissions: list[tuple[str, Permission]] | None = None,
+        max_context: int | None = None, *,
+        effort: str | None = None, perm_hook: str | None = None,
+        compaction_ratio: float | None = None,
+        compaction_target: int | None = None,
+        config: AppConfig | None = None,
+    ) -> int:
+    """Run one prompt through the harness non-interactively and
+        return a process exit code. Assistant content goes to stdout
+        in message order; thinking and tool calls go to stderr, tool
+        results only when verbose; an error yields a non-zero code.
+        No session banner is printed.
+    """
+    console = SilentConsole()
+    result = await _setup_harness(
+        host, model, system, api_key, show_thinking, tools,
+        use_ollama, use_xml, global_config, log_level, session_id,
+        permissions, max_context, effort, perm_hook, compaction_ratio,
+        compaction_target, config, interactive=False, console=console,
+    )
+    if result is None:
+        return 2
+    harness, client = result
+    start = len(harness.history)
+    try:
+        error = await harness.run_once(prompt)
+    finally:
+        console.close()
+        await client.close()
+    if error is not None:
+        print(f"[error] {error}", file=sys.stderr)
+        return 1
+    _report_turn(
+        harness.history[start:], harness.show_thinking, harness.verbose
+    )
+    return 0

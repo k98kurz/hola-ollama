@@ -720,3 +720,17 @@ class Console:
         """
         self._cursor = len(self._line)
         self._lines_used, self._cursor_row, self._cursor_col = self._layout()
+
+
+class SilentConsole:
+    """Discards all output; used by the non-interactive `run` path,
+        which streams the harness here and prints the result plainly.
+    """
+    async def write_line(self, text: str = "") -> None:
+        """Discard `text`."""
+
+    async def write_stream(self, text: str, done: bool = False) -> None:
+        """Discard a streamed fragment."""
+
+    def close(self) -> None:
+        """No-op; there is no terminal state to clear."""
