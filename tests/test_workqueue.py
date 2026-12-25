@@ -1,7 +1,7 @@
 import asyncio
 import unittest
 
-from hola.cui.basic.workqueue import WorkQueue
+from hola.workqueue import WorkQueue
 
 
 class TestWorkQueue(unittest.IsolatedAsyncioTestCase):

@@ -3,12 +3,10 @@ Built-in slash command definitions for the basic chat harness,
 plus the small parsing helpers they rely on.
 """
 
-from dataclasses import dataclass
 from logging import getLevelName
 from pathlib import Path
 from typing import TYPE_CHECKING
 from hola.context import calculate_context_size
-from hola.errors import validated_dataclass
 from hola.helpers import render_tool_result
 from hola.logger import get_log_level, set_log_level
 from hola.permissions import PERM_HOOK_MODES, Permission
@@ -20,6 +18,7 @@ from hola.session import (
 from hola.session.exceptions import (
     SessionAlreadyExistsError, SessionNotFoundError
 )
+from hola.runner import CompactJob, write_default_model
 from hola.tools.core import execute_tool_call, get_tool, list_tools
 from hola.tools.types import ToolCall, ToolCallFunction
 from hola.types import Message, RollbackEntry, Role, SessionProtocol
@@ -28,18 +27,6 @@ import json
 
 if TYPE_CHECKING:
     from .harness import ChatHarness
-
-
-@validated_dataclass
-class CompactJob:
-    """A manual compaction request queued for the worker. `request`
-        is the optional compaction context argument; `session_id`
-        and `phase` are captured at enqueue time so the worker can
-        skip a stale job after a session switch.
-    """
-    request: str | None
-    session_id: str
-    phase: str
 
 
 def queue_item_label(item: Message | CompactJob) -> str:
@@ -101,22 +88,6 @@ def strip_quotes(path: str) -> str:
     return path
 
 
-def write_default_model(
-        session: SessionProtocol, model: str, *, overwrite: bool = False
-    ) -> str:
-    """Write `model` as `models.DEFAULT` in the session config and
-        persist it. An existing default is kept unless `overwrite`
-        is set. Returns the resulting default model name.
-    """
-    config = session.config
-    models = config.get('models', {})
-    if overwrite or not models.get('DEFAULT'):
-        models['DEFAULT'] = model
-    config['models'] = models
-    session.config = config
-    return models['DEFAULT']
-
-
 def configure_new_session(
         session: Session, model: str,
         max_context: dict[str, int] | None = None,
@@ -160,7 +131,7 @@ async def refuse_if_busy(harness: "ChatHarness") -> bool:
     """Write the busy refusal and return True when the worker is
         mid-turn; otherwise do nothing and return False.
     """
-    if not harness._processing:
+    if not harness.processing:
         return False
     await harness.console.write_stream("cannot while the agent is running" + "\n")
     return True
@@ -290,14 +261,11 @@ def register_slash_commands(harness: "ChatHarness") -> None:
             )
             return
         if scope in ("all", "turn"):
-            harness._worker_task.cancel()
-            harness.spawn_worker()
+            harness.cancel_turn()
         if scope in ("all", "tool"):
-            for task in harness._bg_tasks:
-                task.cancel()
+            harness.cancel_background()
         if scope == "all":
-            harness.resolve_pending_approval("deny")
-            harness._pending_approval = None
+            harness.deny_pending()
 
     @harness.slash("allow", "approve a pending permission request")
     async def allow(text: str):
@@ -394,7 +362,7 @@ def register_slash_commands(harness: "ChatHarness") -> None:
                 )
                 return
             harness.perm_hook = rest
-            if harness._pending_approval is not None and rest != "ask":
+            if harness.has_pending_approval and rest != "ask":
                 harness.resolve_pending_approval(
                     "allow_once" if rest == "allow" else "deny"
                 )
@@ -586,9 +554,7 @@ def register_slash_commands(harness: "ChatHarness") -> None:
                     render_tool_result(result) + "\n"
                 )
 
-            task = asyncio.create_task(run_tool())
-            harness._bg_tasks.add(task)
-            task.add_done_callback(harness._bg_tasks.discard)
+            harness.spawn_background(run_tool())
             return
 
         lines = []
@@ -918,7 +884,7 @@ def register_slash_commands(harness: "ChatHarness") -> None:
             else:
                 harness.queue.put_front(Message(role=Role.USER, content=msg))
             await harness.console.write_stream(f"steered: {msg}" + "\n")
-        harness._steer = True
+        harness.steering = True
 
     @harness.slash("queue", "show queued prompts")
     async def show_queue(_: str):
@@ -934,7 +900,7 @@ def register_slash_commands(harness: "ChatHarness") -> None:
     @harness.slash("nvm", "remove a queued prompt and cancel steering")
     @harness.slash("nevermind", "remove a queued prompt and cancel steering")
     async def nvm(text: str):
-        harness._steer = False
+        harness.steering = False
         if harness.queue.empty():
             await harness.console.write_stream("queue is empty" + "\n")
             return

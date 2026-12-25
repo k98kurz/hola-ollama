@@ -95,7 +95,7 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
         """Drive the harness worker with prompts, waiting for each
             message cycle to finish before submitting the next.
         """
-        worker = asyncio.create_task(harness._worker())
+        worker = asyncio.create_task(harness.runner._worker())
         try:
             for prompt in prompts:
                 await harness.submit(prompt)
@@ -109,7 +109,7 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
         """Run a slash command against a live worker, returning the
             captured console output after the queue drains.
         """
-        worker = asyncio.create_task(harness._worker())
+        worker = asyncio.create_task(harness.runner._worker())
         try:
             ainput.stdout = io.StringIO()
             await harness.handle_slash_command(command)
@@ -198,14 +198,14 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
 
     async def test_processing_flag_blocks_mid_turn(self):
         harness = self.make_harness(system=SLOW_CONTROL)
-        worker = asyncio.create_task(harness._worker())
+        worker = asyncio.create_task(harness.runner._worker())
         try:
             await harness.submit("hello")
             for _ in range(300):
-                if harness._processing:
+                if harness.processing:
                     break
                 await asyncio.sleep(0.01)
-            assert harness._processing
+            assert harness.processing
 
             ainput.stdout = io.StringIO()
             await harness.handle_slash_command("/clear")
@@ -214,7 +214,7 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
             assert "hello" in [m.content for m in harness.history]
 
             await asyncio.wait_for(harness.queue.join(), 15)
-            assert not harness._processing
+            assert not harness.processing
         finally:
             worker.cancel()
             with suppress(asyncio.CancelledError):
@@ -293,7 +293,7 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
             'context_compaction_target': {AGENT_PHASE: 16},
         }
         harness = self.make_harness()
-        worker = asyncio.create_task(harness._worker())
+        worker = asyncio.create_task(harness.runner._worker())
         try:
             ainput.stdout = io.StringIO()
             await harness.submit("hello")
@@ -321,14 +321,14 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
             'context_compaction_target': {AGENT_PHASE: 16},
         }
         harness = self.make_harness(system=SLOW_CONTROL)
-        worker = asyncio.create_task(harness._worker())
+        worker = asyncio.create_task(harness.runner._worker())
         try:
             await harness.submit("hello")
             for _ in range(300):
-                if harness._processing:
+                if harness.processing:
                     break
                 await asyncio.sleep(0.01)
-            assert harness._processing
+            assert harness.processing
             ainput.stdout = io.StringIO()
             await harness.handle_slash_command("/compact")
             out = ainput.stdout.getvalue()
@@ -358,15 +358,15 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
                 Message(role=Role.USER, content=f"seed {i} " + "x" * 200),
             )
         harness.history.extend(self.session.get_history(AGENT_PHASE))
-        harness._worker_task = asyncio.create_task(harness._worker())
+        harness.runner._worker_task = asyncio.create_task(harness.runner._worker())
         ainput.stdout = io.StringIO()
         await harness.handle_slash_command("/compact")
         for _ in range(300):
-            if harness._processing:
+            if harness.processing:
                 break
             await asyncio.sleep(0.01)
-        assert harness._processing
-        old = harness._worker_task
+        assert harness.processing
+        old = harness.runner._worker_task
         await harness.handle_slash_command("/cancel turn")
         with suppress(asyncio.CancelledError):
             await old
@@ -379,9 +379,9 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
         history = self.session.get_history(AGENT_PHASE)
         assert any(m.content == "hello" for m in history), history
         assert not any(m.is_compaction for m in history), history
-        harness._worker_task.cancel()
+        harness.runner._worker_task.cancel()
         with suppress(asyncio.CancelledError):
-            await harness._worker_task
+            await harness.runner._worker_task
 
     async def test_compact_stale_session_skipped(self):
         """A job whose session changed before pickup is skipped
@@ -392,7 +392,7 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
         await harness.handle_slash_command("/compact")
         other = Session(f"stale_{time.time_ns()}", portable=True)
         await harness.rebind_session(other)
-        worker = asyncio.create_task(harness._worker())
+        worker = asyncio.create_task(harness.runner._worker())
         try:
             await asyncio.wait_for(harness.queue.join(), 15)
             out = ainput.stdout.getvalue()
@@ -415,7 +415,7 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
         await harness.submit("alpha")
         await harness.submit("beta")
         await harness.handle_slash_command("/steer gamma")
-        worker = asyncio.create_task(harness._worker())
+        worker = asyncio.create_task(harness.runner._worker())
         try:
             await asyncio.wait_for(harness.queue.join(), 5)
             await harness.submit("delta")
@@ -436,7 +436,7 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
         await harness.submit("alpha")
         await harness.submit("beta")
         await harness.handle_slash_command("/nvm 2")
-        worker = asyncio.create_task(harness._worker())
+        worker = asyncio.create_task(harness.runner._worker())
         try:
             await asyncio.wait_for(harness.queue.join(), 5)
         finally:
@@ -453,7 +453,7 @@ class TestHarnessPersistence(unittest.IsolatedAsyncioTestCase):
         harness = self.make_harness()
         await harness.submit("alpha")
         harness.queue.put_nowait(object())
-        worker = asyncio.create_task(harness._worker())
+        worker = asyncio.create_task(harness.runner._worker())
         try:
             await asyncio.wait_for(harness.queue.join(), 5)
             assert not worker.done(), worker.exception()
@@ -513,7 +513,7 @@ class TestHarnessAutocompact(unittest.IsolatedAsyncioTestCase):
             system=NO_TOOLS_CONTROL, show_thinking=False,
             tools=[], session=self.session,
         )
-        worker = asyncio.create_task(harness._worker())
+        worker = asyncio.create_task(harness.runner._worker())
         try:
             # Turn 1: over threshold.
             await harness.submit("word " * 2000)
@@ -574,7 +574,7 @@ class TestHarnessAutocompact(unittest.IsolatedAsyncioTestCase):
             system=TOOL_CONTROL, show_thinking=False,
             tools=tools, session=self.session,
         )
-        worker = asyncio.create_task(harness._worker())
+        worker = asyncio.create_task(harness.runner._worker())
         try:
             # "word " * 500 estimates at 625 tokens, under 640.
             await harness.submit("word " * 500)

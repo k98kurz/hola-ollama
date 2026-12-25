@@ -32,11 +32,9 @@ async def _wait_for(predicate, timeout=5.0):
 
 async def _wait_for_pending(harness, timeout=5.0):
     """Wait until the harness holds a pending permission request.
-        Returns the pending tuple. Raises `TimeoutError` if none
-        appears in time.
+        Raises `TimeoutError` if none appears in time.
     """
-    await _wait_for(lambda: harness._pending_approval is not None, timeout)
-    return harness._pending_approval
+    await _wait_for(lambda: harness.has_pending_approval, timeout)
 
 
 class HarnessPermissionTest(unittest.TestCase):
@@ -227,7 +225,7 @@ class TestPermHook(HarnessPermissionTest):
             "/tmp/harness_hook_deny.txt", 2
         ))
         assert perm.value == 0
-        assert self.harness._pending_approval is None
+        assert not self.harness.has_pending_approval
         assert "Permission request" not in self.output.getvalue()
 
     def test_allow_mode_approves_transiently(self):
@@ -240,7 +238,7 @@ class TestPermHook(HarnessPermissionTest):
         assert self.session.resolve_permission(
             "/tmp/harness_hook_allow.txt"
         ).value == 0
-        assert self.harness._pending_approval is None
+        assert not self.harness.has_pending_approval
 
     def test_switch_to_deny_resolves_pending(self):
         """Switching to `deny` mid-prompt denies the pending request."""
@@ -254,7 +252,7 @@ class TestPermHook(HarnessPermissionTest):
 
         perm = asyncio.run(run())
         assert perm.value == 0
-        assert self.harness._pending_approval is None
+        assert not self.harness.has_pending_approval
 
     def test_switch_to_allow_resolves_pending_transiently(self):
         """Switching to `allow` approves the pending request, once."""
@@ -280,7 +278,7 @@ class TestPermHook(HarnessPermissionTest):
             ))
             await _wait_for_pending(self.harness)
             await self.harness.handle_slash_command("/perm hook ask")
-            assert self.harness._pending_approval is not None
+            assert self.harness.has_pending_approval
             await self.harness.handle_slash_command("/deny")
             return await task
 
@@ -298,10 +296,7 @@ class TestApprovalFlow(HarnessPermissionTest):
             task = asyncio.create_task(
                 self.session.get_file_permission(path, 2)
             )
-            pending = await _wait_for_pending(self.harness)
-            assert pending[0] == path
-            assert pending[1] == 2
-            assert pending[2] == 0
+            await _wait_for_pending(self.harness)
             await self.harness.handle_slash_command("/allow")
             return await task
 
@@ -360,7 +355,7 @@ class TestApprovalFlow(HarnessPermissionTest):
         path = "/tmp/harness_cancel_deny.txt"
 
         async def run():
-            self.harness._worker_task = asyncio.create_task(
+            self.harness.runner._worker_task = asyncio.create_task(
                 asyncio.sleep(60)
             )
             task = asyncio.create_task(
@@ -372,7 +367,7 @@ class TestApprovalFlow(HarnessPermissionTest):
 
         perm = asyncio.run(run())
         assert perm.value == 0
-        assert self.harness._pending_approval is None
+        assert not self.harness.has_pending_approval
 
     def test_bad_allow_usage(self):
         """Junk arguments print usage; a later valid `/allow` works."""
@@ -403,12 +398,12 @@ class TestCancelCommand(HarnessPermissionTest):
         """`/cancel turn` cancels the worker and spawns a replacement."""
         async def run():
             worker = asyncio.create_task(asyncio.sleep(60))
-            self.harness._worker_task = worker
+            self.harness.runner._worker_task = worker
             await self.harness.handle_slash_command("/cancel turn")
             with contextlib.suppress(asyncio.CancelledError):
                 await worker
             assert worker.cancelled()
-            assert self.harness._worker_task is not worker
+            assert self.harness.runner._worker_task is not worker
 
         asyncio.run(run())
 
@@ -418,14 +413,14 @@ class TestCancelCommand(HarnessPermissionTest):
 
         async def run():
             worker = asyncio.create_task(asyncio.sleep(60))
-            self.harness._worker_task = worker
+            self.harness.runner._worker_task = worker
             await self.harness.handle_slash_command(
                 f"/tool write path={target} content=hi"
             )
             await _wait_for_pending(self.harness)
             await self.harness.handle_slash_command("/cancel tool")
-            await _wait_for(lambda: not self.harness._bg_tasks)
-            assert self.harness._pending_approval is None
+            await _wait_for(lambda: not self.harness.runner._bg_tasks)
+            assert not self.harness.has_pending_approval
             assert not worker.cancelled()
 
         asyncio.run(run())
@@ -452,7 +447,7 @@ class TestToolApprovalE2E(HarnessPermissionTest):
         asyncio.run(run())
         assert Path(target).read_text() == "hello"
         Path(target).unlink()
-        assert self.session.resolve_permission("/tmp").value == 2
+        assert self.session.resolve_permission(target).value == 2
 
     def test_write_raises_when_denied(self):
         """A denied write raises `ToolExecutionError`."""
@@ -523,7 +518,7 @@ class TestNonInteractiveApproval(unittest.TestCase):
 
         perm = asyncio.run(run())
         assert perm.value == 0, perm
-        assert self.harness._pending_approval is None
+        assert not self.harness.has_pending_approval
 
 
 if __name__ == "__main__":

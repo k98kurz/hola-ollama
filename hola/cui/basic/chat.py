@@ -6,9 +6,7 @@ API keys, tool selection, and a thinking-mode toggle.
 
 from . import AGENT_PHASE, ChatHarness, Console
 from .ainput import CYAN, RESET, SilentConsole
-from .commands import (
-    confirm_create_session, resolve_target, write_default_model
-)
+from .commands import confirm_create_session, resolve_target
 from hola.client import BaseClient, ClientConfig
 from hola.config import AppConfig, apply_to_session, resolve_api_key
 from hola.errors import value_assert
@@ -16,6 +14,7 @@ from hola.helpers import render_tool_call
 from hola.logger import get_logger, set_log_level
 from hola.ollama import OllamaClient
 from hola.permissions import PERM_HOOK_MODES, Permission
+from hola.runner import write_default_model
 from hola.session import Session, create_session, session_exists
 from hola.tools.types import ToolDefinition
 from hola.types import Message, Role

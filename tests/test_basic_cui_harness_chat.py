@@ -735,7 +735,7 @@ class TestWorkerIdleGuard(unittest.IsolatedAsyncioTestCase):
         self.seed(harness)
         victim = Session(f"victim_{time.time_ns()}", portable=True)
         other = Session(f"other_{time.time_ns()}", portable=True)
-        harness._processing = True
+        harness.processing = True
 
         for cmd in ("/clear", "/session new", "/rollback", "/rollforward",
                     "/session name foo", "/config context max 8192"):
@@ -758,7 +758,7 @@ class TestWorkerIdleGuard(unittest.IsolatedAsyncioTestCase):
 
     async def test_readonly_allowed_while_busy(self):
         harness = self.make_harness()
-        harness._processing = True
+        harness.processing = True
 
         out = await self.run_command(harness, "/session")
         assert BUSY_REFUSAL not in out
@@ -771,7 +771,7 @@ class TestWorkerIdleGuard(unittest.IsolatedAsyncioTestCase):
     async def test_mutation_allowed_when_idle(self):
         harness = self.make_harness()
         self.seed(harness)
-        harness._processing = False
+        harness.processing = False
 
         out = await self.run_command(harness, "/clear")
         assert BUSY_REFUSAL not in out

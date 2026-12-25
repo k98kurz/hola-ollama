@@ -172,7 +172,7 @@ class TestLoadUnloadTools(unittest.IsolatedAsyncioTestCase):
 
     async def test_refused_while_busy(self):
         harness = self.make_harness(tools=[get_tool("load_unload_echo")])
-        harness._processing = True
+        harness.processing = True
         out = await self.run_command(harness, "/loadtool load_unload_add")
         assert BUSY_REFUSAL in out, out
         assert self.names(harness) == ["load_unload_echo"], harness.tools
@@ -181,7 +181,7 @@ class TestLoadUnloadTools(unittest.IsolatedAsyncioTestCase):
         )
         assert BUSY_REFUSAL in out, out
         assert self.names(harness) == ["load_unload_echo"], harness.tools
-        harness._processing = False
+        harness.processing = False
 
     async def test_help_lists_commands(self):
         harness = self.make_harness()
