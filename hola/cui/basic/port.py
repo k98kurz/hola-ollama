@@ -40,7 +40,6 @@ class ConsolePort:
 
     async def response_start(self) -> None:
         self._separator_armed = False
-        await self.console.write_line("")
 
     async def thought_start(self) -> None:
         if self.policy.show_thinking:
@@ -80,9 +79,9 @@ class ConsolePort:
         )
 
     async def response_stats(self, stats: ResponseStats) -> None:
-        if not self.policy.show_stats:
-            return
-        await self.console.write_stream(f"[stats] {stats}", done=True)
+        if self.policy.show_stats:
+            await self.console.write_stream(f"[stats] {stats}", done=True)
+        await self.console.write_line("")
 
     async def assistant_message(self, message: Message) -> None:
         lines = [""]

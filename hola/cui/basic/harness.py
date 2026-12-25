@@ -248,7 +248,7 @@ class ChatHarness:
     async def submit(self, text: str) -> None:
         """Queue a user message and echo a blank line."""
         await self.runner.submit(text)
-        await self.console.write_line("\n")
+        await self.console.write_line("")
 
     async def run(self) -> None:
         """Read input until `/quit` or EOF. The worker is cancelled

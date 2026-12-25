@@ -46,13 +46,10 @@ PAGE_DOWN_SEQS = ("[6~",)
 # --- ANSI terminal sequences ---
 CR = "\r"
 LF = "\n"
-CLEAR_LINE = f"{ESC}[K"
-CLEAR_ENTIRE_LINE = f"{ESC}[2K"
 CLEAR_SCREEN = f"{ESC}[2J"
-MOVE_DOWN_1 = f"{ESC}[1B"
+CLEAR_TO_SCREEN_END = f"{ESC}[0J"
 MOVE_TO_LINE_START = f"{ESC}[1G"
 MOVE_TO_ORIGIN = f"{ESC}[1H"
-ERASE_LAST_CHAR = "\b \b"
 
 # --- ANSI color/style codes ---
 RESET = f"{ESC}[0m"
@@ -79,6 +76,11 @@ def visual_length(text: str) -> tuple[int,]:
 def ansi_move_up(n: int) -> str:
     """Return the ANSI sequence to move the cursor up `n` lines."""
     return f"{ESC}[{n}A"
+
+
+def ansi_move_down(n: int) -> str:
+    """Return the ANSI sequence to move the cursor down `n` lines."""
+    return f"{ESC}[{n}B"
 
 
 class BlockRequest:
@@ -325,8 +327,9 @@ class Console:
             self._stream_line = ""
 
         # erase to the beginning of the prompt line
-        stdout.write(ansi_move_up(self._cursor_row))
-        stdout.write(MOVE_TO_LINE_START + CLEAR_ENTIRE_LINE + CR)
+        if self._cursor_row:
+            stdout.write(ansi_move_up(self._cursor_row))
+        stdout.write(MOVE_TO_LINE_START + CLEAR_TO_SCREEN_END)
 
         # then just fucking print the goddamn text
         stdout.write(text + "\n")
@@ -342,7 +345,9 @@ class Console:
 
     async def write_stream(self, text: str, done: bool = False) -> None:
         """Write part of a stream of text. Expecting a token stream from
-            an LLM.
+            an LLM. The open pending stream line, if any, is closed by
+            exactly one newline via `done` or the prompt tail. Blank
+            lines above the prompt are caller content.
         """
         if not self._active:
             stdout.write(text)
@@ -353,26 +358,18 @@ class Console:
 
         # erase the stream line and the prompt region
         async with self._stream_lock:
-            stream_lines = self._wrap_count(
-                visual_length(self._stream_line)[-1]
+            stream_lines = (
+                self._wrap_count(visual_length(self._stream_line)[-1])
+                if self._stream_line
+                else 0
             )
-            total_lines = stream_lines + self._lines_used
-            stdout.write(ansi_move_up(self._cursor_row + stream_lines))
-            for _ in range(total_lines):
-                stdout.write(CLEAR_ENTIRE_LINE)
-                if _ < total_lines - 1:
-                    stdout.write(MOVE_DOWN_1)
-            if total_lines > 1:
-                stdout.write(ansi_move_up(total_lines - 1))
-            stdout.write(MOVE_TO_LINE_START)
-
-            # just a single fucking newline
-            if not text.strip() and "\n" in text:
-                stdout.write(self._stream_line + "\n")
-                self._stream_line = ""
+            move_up = self._cursor_row + stream_lines
+            if move_up:
+                stdout.write(ansi_move_up(move_up))
+            stdout.write(MOVE_TO_LINE_START + CLEAR_TO_SCREEN_END)
 
             # if text contains a new line
-            elif "\n" in text:
+            if "\n" in text:
                 parts = text.split("\n")
                 stdout.write(self._stream_line + parts[0] + "\n")
                 if len(parts) > 2:
@@ -385,13 +382,14 @@ class Console:
                 self._stream_line += text
                 stdout.write(self._stream_line)
 
-        # print an extra newline when fucking done
-        if done:
+        if done and self._stream_line:
             self._stream_line = ""
             stdout.write("\n")
 
         # then fucking print the fucking prompt
-        stdout.write("\n" + self.prompt)
+        if self._stream_line:
+            stdout.write("\n")
+        stdout.write(self.prompt)
         if self._in_block:
             stdout.write("\n".join(self._buffer))
         else:
@@ -405,13 +403,16 @@ class Console:
 
     def _position_after_width(self, width: int) -> tuple[int, int]:
         """Give the `(row, col)` of the cursor position after writing
-            `width` visual characters from the top-left corner.
+            `width` visual characters from the top-left corner. Content
+            ending on the last column leaves the cursor in the
+            terminal's deferred-wrap state on the current row, never
+            on the next row's first column.
         """
         if width == 0:
             return 0, 0
         if width % self.width == 0:
-            return width // self.width, 0
-        return (width - 1) // self.width, width % self.width
+            return width // self.width - 1, self.width - 1
+        return width // self.width, width % self.width
 
     def _reset_bookkeeping(self) -> None:
         """Reset region size and cursor to a prompt-only, empty-line state."""
@@ -655,35 +656,31 @@ class Console:
             self._redraw()
 
     def _redraw(self) -> None:
-        """Redraw the prompt and current line."""
+        """Redraw the prompt and current line. The prompt region is
+            always the bottom-most content on screen, so the region is
+            erased with a single clear-to-end-of-screen from its top
+            instead of stepping down row by row; that never forces
+            terminal scrolling and lets the region shrink without
+            leaving orphaned rows behind.
+        """
         total, cursor_row, cursor_col = self._layout()
-        to_clear = max(self._lines_used, total)
 
         if self._cursor_row:
             stdout.write(ansi_move_up(self._cursor_row))
-        stdout.write(MOVE_TO_LINE_START + CLEAR_ENTIRE_LINE)
-
-        for i in range(to_clear):
-            stdout.write(CLEAR_LINE)
-            if i < to_clear - 1:
-                stdout.write(MOVE_DOWN_1)
-
-        if to_clear > 1:
-            stdout.write(ansi_move_up(to_clear - 1))
-        stdout.write(MOVE_TO_LINE_START)
+        stdout.write(MOVE_TO_LINE_START + CLEAR_TO_SCREEN_END)
         stdout.write(self.prompt + self._line)
 
-        end_row, end_col = self._position_after_width(
-            visual_length(self.prompt + self._line)[-1]
-        )
-        move_up = end_row - cursor_row
-        if move_up > 0:
-            stdout.write(ansi_move_up(move_up))
-        if not self._in_block:
-            if end_col > cursor_col:
-                stdout.write(f"{ESC}[{end_col - cursor_col}D")
-            elif end_col < cursor_col:
-                stdout.write(f"{ESC}[{cursor_col - end_col}C")
+        widths = visual_length(self.prompt + self._line)
+        end_row = sum(self._wrap_count(w) for w in widths[:-1])
+        end_row += self._position_after_width(widths[-1])[0]
+        move = cursor_row - end_row
+        stdout.write(CR)
+        if move < 0:
+            stdout.write(ansi_move_up(-move))
+        elif move > 0:
+            stdout.write(ansi_move_down(move))
+        if cursor_col:
+            stdout.write(f"{ESC}[{cursor_col}C")
 
         self._lines_used = total
         self._cursor_row = cursor_row
@@ -707,10 +704,12 @@ class Console:
         if col == 0:
             cursor_row, cursor_col = base_row, 0
         elif col % self.width == 0:
-            cursor_row, cursor_col = base_row + col // self.width, 0
+            cursor_row, cursor_col = (
+                base_row + col // self.width - 1, self.width - 1
+            )
         else:
             cursor_row, cursor_col = (
-                base_row + (col - 1) // self.width, col % self.width
+                base_row + col // self.width, col % self.width
             )
         return total, cursor_row, cursor_col
 

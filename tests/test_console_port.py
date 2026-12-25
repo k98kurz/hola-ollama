@@ -65,10 +65,10 @@ class TestConsolePort(unittest.IsolatedAsyncioTestCase):
         await self.port.response_stats(stats)
         await self.port.response_end()
         expected = (
-            "\n"
             f"{GREEN}<thought>{RESET}\nthink\n{GREEN}</thought>{RESET}\n"
             f"{GREEN}assistant>{RESET} hello"
             f"[stats] {stats}\n"
+            "\n"
             "\n"
         )
         assert self.capture() == expected, self.capture()
@@ -83,12 +83,12 @@ class TestConsolePort(unittest.IsolatedAsyncioTestCase):
         await self.port.tool_call(call)
         await self.port.tool_call(call2)
         assert self.capture() == (
-            "\n" + f"{GREEN}assistant>{RESET} x" + "\n" + rendered
+            f"{GREEN}assistant>{RESET} x" + "\n" + rendered
             + f"{YELLOW}{render_tool_call(call2)}{RESET}\n"
         )
         await self.port.response_start()
         await self.port.tool_call(call)
-        assert self.capture() == "\n" + rendered
+        assert self.capture() == rendered
 
     async def test_tool_result_block(self):
         self.policy.verbose = True
@@ -194,7 +194,7 @@ class TestConsolePort(unittest.IsolatedAsyncioTestCase):
         await self.port.thought_end()
         await self.port.response_stats(stats)
         await self.port.tool_result(call, "echo: hi")
-        assert self.capture() == ""
+        assert self.capture() == "\n"
 
         self.policy.show_thinking = True
         self.policy.show_stats = True
